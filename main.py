@@ -1,5 +1,4 @@
 import asyncio
-import difflib
 import functools
 import inspect
 import json
@@ -74,7 +73,7 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_jacket"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK猜曲绘插件"
-PLUGIN_VERSION = "1.4.2"
+PLUGIN_VERSION = "1.4.3"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_jacket"
 
 
@@ -407,18 +406,9 @@ class LocalDataManager:
         """获取歌曲的所有别名"""
         return self.aliases_map.get(music_id, [])
 
-    @staticmethod
-    def _normalize_answer(text: str) -> str:
-        """去掉空白与常见标点后统一小写，用于宽松比较。"""
-        return re.sub(
-            r"[\s\-_/·・:：!！?？'\"“”‘’()（）\[\]【】,，.。~～]+",
-            "",
-            text.lower(),
-        )
-
     def check_answer(self, music_id: int, answer: str) -> tuple[bool, str]:
         """
-        检查答案是否正确（支持适度模糊匹配）
+        检查答案是否正确（支持模糊匹配）
 
         Args:
             music_id: 歌曲ID
@@ -427,12 +417,8 @@ class LocalDataManager:
         Returns:
             (是否正确, 匹配到的名称)
         """
-        answer = answer.strip()
+        answer = answer.strip().lower()
         if not answer:
-            return False, ""
-
-        norm_answer = self._normalize_answer(answer)
-        if not norm_answer:
             return False, ""
 
         cn_title = self.cn_map.get(music_id, "")
@@ -442,41 +428,37 @@ class LocalDataManager:
         all_names = [cn_title, original_name] + aliases
         all_names = [n for n in all_names if n]
 
-        # 1) 精确匹配：原文一致，或去掉空白/标点后一致
         for name in all_names:
-            if answer.lower() == name.lower() or norm_answer == self._normalize_answer(name):
+            if answer == name.lower():
                 return True, name
 
-        # 2) 包含匹配：短侧至少 3 个字符，且不短于长侧的 45%
-        #    旧实现接受任意 1 字符子串，输入 "e" / "世" 就能判对
-        for name in all_names:
-            norm_name = self._normalize_answer(name)
-            if not norm_name:
-                continue
-            short, long = sorted((norm_answer, norm_name), key=len)
-            if len(short) >= 3 and short in long and len(short) / len(long) >= 0.45:
-                return True, name
-
-        # 3) 相似度匹配：容忍错别字/漏字，至少 3 个字符且整体相似度 >= 0.75
-        if len(norm_answer) >= 3:
+        if len(answer) >= 1:
             for name in all_names:
-                norm_name = self._normalize_answer(name)
-                if len(norm_name) < 3:
-                    continue
-                if difflib.SequenceMatcher(None, norm_answer, norm_name).ratio() >= 0.75:
+                name_lower = name.lower()
+                if len(name_lower) >= 1:
+                    if answer in name_lower or name_lower in answer:
+                        return True, name
+
+        if len(answer) >= 2:
+            for name in all_names:
+                if self._similar(answer, name.lower(), threshold=0.55):
                     return True, name
 
-        # 4) 形近字符容错（1/l、0/o、5/s 等）
-        if len(norm_answer) >= 3:
+        if len(answer) >= 3:
             for name in all_names:
-                if self._typo_tolerant_match(norm_answer, self._normalize_answer(name)):
+                if self._fuzzy_match(answer, name.lower()):
+                    return True, name
+
+        if len(answer) >= 2:
+            for name in all_names:
+                if self._typo_tolerant_match(answer, name.lower()):
                     return True, name
 
         return False, ""
 
     def _fuzzy_match(self, s1: str, s2: str) -> bool:
         """
-        模糊匹配（保留给旧调用方，判定已收紧：至少 3 字符）
+        模糊匹配，允许部分字符不匹配
         """
         if not s1 or not s2:
             return False
@@ -486,7 +468,7 @@ class LocalDataManager:
         if s1 == s2:
             return True
 
-        if len(s1) < 3 or len(s2) < 3:
+        if len(s1) < 2 or len(s2) < 2:
             return False
 
         s1_chars = set(s1)
@@ -508,14 +490,10 @@ class LocalDataManager:
 
     def _contains_significant_substring(self, s1: str, s2: str) -> bool:
         """
-        检查是否包含有意义的子串（子串至少 3 字符，且覆盖短侧 45% 以上）
+        检查是否包含有意义的子串
         """
-        if not s1 or not s2:
-            return False
         min_len = min(len(s1), len(s2))
-        check_len = max(3, int(min_len * 0.45))
-        if check_len > min_len:
-            return False
+        check_len = max(1, int(min_len * 0.3))
 
         for i in range(len(s1) - check_len + 1):
             substr = s1[i:i + check_len]
@@ -576,9 +554,9 @@ class LocalDataManager:
         if s1_normalized == s2_normalized:
             return True
 
-        short, long = sorted((s1_normalized, s2_normalized), key=len)
-        if len(short) >= 3 and short in long and len(short) / len(long) >= 0.45:
-            return True
+        if len(s1_normalized) >= 1 and len(s2_normalized) >= 1:
+            if s1_normalized in s2_normalized or s2_normalized in s1_normalized:
+                return True
 
         return False
 
@@ -592,8 +570,7 @@ class LocalDataManager:
         if s1 == s2:
             return True
 
-        short, long = sorted((s1, s2), key=len)
-        if len(short) >= 3 and short in long and len(short) / len(long) >= 0.45:
+        if s1 in s2 or s2 in s1:
             return True
 
         common = sum(1 for c in s1 if c in s2)
