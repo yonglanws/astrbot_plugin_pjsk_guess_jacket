@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import functools
 import inspect
 import json
@@ -25,14 +26,22 @@ try:
     from astrbot.api.event import filter, AstrMessageEvent
     from astrbot.api.star import Context, Star, register, StarTools
     import astrbot.api.message_components as Comp
-    from astrbot.core.utils.session_waiter import session_waiter, SessionController
+    from astrbot.core.utils.session_waiter import (
+        session_waiter,
+        SessionController,
+        SessionFilter,
+    )
     from astrbot.api import AstrBotConfig
     from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 except ImportError:
     logger.error("Failed to import from astrbot.api, attempting fallback.")
     from astrbot.core.plugin import Plugin as Star, Context, register, filter, AstrMessageEvent
     import astrbot.core.message_components as Comp
-    from astrbot.core.utils.session_waiter import session_waiter, SessionController
+    from astrbot.core.utils.session_waiter import (
+        session_waiter,
+        SessionController,
+        SessionFilter,
+    )
 
     class StarTools:
         @staticmethod
@@ -65,7 +74,7 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_jacket"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK猜曲绘插件"
-PLUGIN_VERSION = "1.4.1"
+PLUGIN_VERSION = "1.4.2"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_jacket"
 
 
@@ -398,9 +407,18 @@ class LocalDataManager:
         """获取歌曲的所有别名"""
         return self.aliases_map.get(music_id, [])
 
+    @staticmethod
+    def _normalize_answer(text: str) -> str:
+        """去掉空白与常见标点后统一小写，用于宽松比较。"""
+        return re.sub(
+            r"[\s\-_/·・:：!！?？'\"“”‘’()（）\[\]【】,，.。~～]+",
+            "",
+            text.lower(),
+        )
+
     def check_answer(self, music_id: int, answer: str) -> tuple[bool, str]:
         """
-        检查答案是否正确（支持模糊匹配）
+        检查答案是否正确（支持适度模糊匹配）
 
         Args:
             music_id: 歌曲ID
@@ -409,8 +427,12 @@ class LocalDataManager:
         Returns:
             (是否正确, 匹配到的名称)
         """
-        answer = answer.strip().lower()
+        answer = answer.strip()
         if not answer:
+            return False, ""
+
+        norm_answer = self._normalize_answer(answer)
+        if not norm_answer:
             return False, ""
 
         cn_title = self.cn_map.get(music_id, "")
@@ -420,37 +442,41 @@ class LocalDataManager:
         all_names = [cn_title, original_name] + aliases
         all_names = [n for n in all_names if n]
 
+        # 1) 精确匹配：原文一致，或去掉空白/标点后一致
         for name in all_names:
-            if answer == name.lower():
+            if answer.lower() == name.lower() or norm_answer == self._normalize_answer(name):
                 return True, name
 
-        if len(answer) >= 1:
-            for name in all_names:
-                name_lower = name.lower()
-                if len(name_lower) >= 1:
-                    if answer in name_lower or name_lower in answer:
-                        return True, name
+        # 2) 包含匹配：短侧至少 3 个字符，且不短于长侧的 45%
+        #    旧实现接受任意 1 字符子串，输入 "e" / "世" 就能判对
+        for name in all_names:
+            norm_name = self._normalize_answer(name)
+            if not norm_name:
+                continue
+            short, long = sorted((norm_answer, norm_name), key=len)
+            if len(short) >= 3 and short in long and len(short) / len(long) >= 0.45:
+                return True, name
 
-        if len(answer) >= 2:
+        # 3) 相似度匹配：容忍错别字/漏字，至少 3 个字符且整体相似度 >= 0.75
+        if len(norm_answer) >= 3:
             for name in all_names:
-                if self._similar(answer, name.lower(), threshold=0.55):
+                norm_name = self._normalize_answer(name)
+                if len(norm_name) < 3:
+                    continue
+                if difflib.SequenceMatcher(None, norm_answer, norm_name).ratio() >= 0.75:
                     return True, name
 
-        if len(answer) >= 3:
+        # 4) 形近字符容错（1/l、0/o、5/s 等）
+        if len(norm_answer) >= 3:
             for name in all_names:
-                if self._fuzzy_match(answer, name.lower()):
-                    return True, name
-
-        if len(answer) >= 2:
-            for name in all_names:
-                if self._typo_tolerant_match(answer, name.lower()):
+                if self._typo_tolerant_match(norm_answer, self._normalize_answer(name)):
                     return True, name
 
         return False, ""
 
     def _fuzzy_match(self, s1: str, s2: str) -> bool:
         """
-        模糊匹配，允许部分字符不匹配
+        模糊匹配（保留给旧调用方，判定已收紧：至少 3 字符）
         """
         if not s1 or not s2:
             return False
@@ -460,7 +486,7 @@ class LocalDataManager:
         if s1 == s2:
             return True
 
-        if len(s1) < 2 or len(s2) < 2:
+        if len(s1) < 3 or len(s2) < 3:
             return False
 
         s1_chars = set(s1)
@@ -482,10 +508,14 @@ class LocalDataManager:
 
     def _contains_significant_substring(self, s1: str, s2: str) -> bool:
         """
-        检查是否包含有意义的子串
+        检查是否包含有意义的子串（子串至少 3 字符，且覆盖短侧 45% 以上）
         """
+        if not s1 or not s2:
+            return False
         min_len = min(len(s1), len(s2))
-        check_len = max(1, int(min_len * 0.3))
+        check_len = max(3, int(min_len * 0.45))
+        if check_len > min_len:
+            return False
 
         for i in range(len(s1) - check_len + 1):
             substr = s1[i:i + check_len]
@@ -546,9 +576,9 @@ class LocalDataManager:
         if s1_normalized == s2_normalized:
             return True
 
-        if len(s1_normalized) >= 1 and len(s2_normalized) >= 1:
-            if s1_normalized in s2_normalized or s2_normalized in s1_normalized:
-                return True
+        short, long = sorted((s1_normalized, s2_normalized), key=len)
+        if len(short) >= 3 and short in long and len(short) / len(long) >= 0.45:
+            return True
 
         return False
 
@@ -562,7 +592,8 @@ class LocalDataManager:
         if s1 == s2:
             return True
 
-        if s1 in s2 or s2 in s1:
+        short, long = sorted((s1, s2), key=len)
+        if len(short) >= 3 and short in long and len(short) / len(long) >= 0.45:
             return True
 
         common = sum(1 for c in s1 if c in s2)
@@ -1207,34 +1238,26 @@ class JacketDatabaseManager:
     ):
         today = time.strftime("%Y-%m-%d")
         platform = self._normalize_platform_name(platform_name)
+        correct_increment = 1 if correct else 0
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             cursor = conn.cursor()
+            # 单条 UPSERT：旧实现先 SELECT 再 INSERT，并发开局/答题会撞主键，
+            # 且首次 INSERT 把 daily_plays 写成 1（与 set_custom_name 的 0 不一致）。
             cursor.execute(
-                "SELECT user_id FROM jacket_user_stats "
-                "WHERE user_id = ? AND platform_name = ?",
-                (str(user_id), platform),
+                """INSERT INTO jacket_user_stats
+                   (user_id, user_name, platform_name, score, attempts,
+                    correct_attempts, last_play_date, daily_plays)
+                   VALUES (?, ?, ?, ?, 1, ?, ?, 0)
+                   ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                       user_name = excluded.user_name,
+                       score = jacket_user_stats.score + excluded.score,
+                       attempts = jacket_user_stats.attempts + 1,
+                       correct_attempts = jacket_user_stats.correct_attempts
+                           + excluded.correct_attempts
+                """,
+                (str(user_id), user_name, platform, score, correct_increment, today),
             )
-            exists = cursor.fetchone() is not None
-
-            if exists:
-                correct_increment = 1 if correct else 0
-                cursor.execute(
-                    """UPDATE jacket_user_stats 
-                       SET score = score + ?, 
-                           attempts = attempts + 1, 
-                           correct_attempts = correct_attempts + ?,
-                           user_name = ?
-                       WHERE user_id = ? AND platform_name = ?""",
-                    (score, correct_increment, user_name, str(user_id), platform),
-                )
-            else:
-                cursor.execute(
-                    "INSERT INTO jacket_user_stats "
-                    "(user_id, user_name, platform_name, score, attempts, correct_attempts, last_play_date, daily_plays) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (str(user_id), user_name, platform, score, 1, 1 if correct else 0, today, 1),
-                )
             conn.commit()
         finally:
             conn.close()
@@ -1449,36 +1472,26 @@ class JacketDatabaseManager:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT user_id FROM jacket_user_stats "
-                "WHERE user_id = ? AND platform_name = ?",
-                (str(user_id), platform),
-            )
-            exists = cursor.fetchone() is not None
-
             if custom_name:
-                if exists:
-                    cursor.execute(
-                        "UPDATE jacket_user_stats SET custom_name = ? "
-                        "WHERE user_id = ? AND platform_name = ?",
-                        (custom_name, str(user_id), platform),
-                    )
-                else:
-                    cursor.execute(
-                        "INSERT INTO jacket_user_stats "
-                        "(user_id, user_name, custom_name, platform_name, score, attempts, "
-                        "correct_attempts, last_play_date, daily_plays) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (str(user_id), user_name, custom_name, platform, 0, 0, 0, today, 0),
-                    )
-            elif exists:
+                # 单条 UPSERT：避免「先 SELECT 再 INSERT」在多平台并发时撞主键
+                cursor.execute(
+                    """INSERT INTO jacket_user_stats
+                       (user_id, user_name, custom_name, platform_name, score,
+                        attempts, correct_attempts, last_play_date, daily_plays)
+                       VALUES (?, ?, ?, ?, 0, 0, 0, ?, 0)
+                       ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                           custom_name = excluded.custom_name
+                    """,
+                    (str(user_id), user_name, custom_name, platform, today),
+                )
+            else:
                 cursor.execute(
                     "UPDATE jacket_user_stats SET custom_name = NULL "
                     "WHERE user_id = ? AND platform_name = ?",
                     (str(user_id), platform),
                 )
-            else:
-                return False
+                if cursor.rowcount == 0:
+                    return False
 
             conn.commit()
             return True
@@ -1693,11 +1706,45 @@ class JacketEffectProcessor:
         enabled_effects = self.get_enabled_effects()
         if not enabled_effects:
             logger.info("没有启用的曲绘效果，使用无效果局。")
-            return "none", "无效果", 0
+            # 与 apply_effect("none") 的返回值保持一致（最低 1 分），
+            # 否则 random_effect 报 0、结算却按 1 计，展示与实际得分会打架。
+            return "none", "无效果", 1
 
         effect_name = random.choice(enabled_effects)
         effect_info = self.EFFECTS[effect_name]
         return effect_name, effect_info["name"], effect_info["difficulty"]
+
+
+class NonAnswerSkipFilter(SessionFilter):
+    """让明显不是答案的消息绕开对局 waiter。
+
+    AstrBot 4.30 的 SessionFilter 只能决定「会话键」：命中 waiter 的事件一定会被
+    stop_event 吞掉，与 handler 里的判断无关。所以这里给不可能命中的消息换一个
+    独立会话键（会话键 + 发送者），让它们继续走正常处理（别的插件指令、LLM 等）。
+
+    首次调用是 session_waiter 注册自己，必须返回真实会话键。
+    """
+
+    CONTROL_WORDS = {"退出", "退出本局", "退出自动模式"}
+    MAX_ANSWER_LEN = 60
+
+    def __init__(self) -> None:
+        self._registered = False
+
+    def filter(self, event: AstrMessageEvent) -> str:
+        base = event.unified_msg_origin
+        if not self._registered:
+            self._registered = True
+            return base
+
+        text = (event.message_str or "").strip()
+        stripped = text[1:].strip() if text.startswith("/") else text
+        if stripped in self.CONTROL_WORDS:
+            return base
+        # "/" 开头的是别的插件的指令（游戏控制词已排除）；超长文本不可能是歌名
+        if len(stripped) > self.MAX_ANSWER_LEN:
+            return f"{base}|skip|{event.get_sender_id()}"
+        return base
 
 
 @register(PLUGIN_NAME, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION, PLUGIN_VERSION, PLUGIN_REPO_URL)
@@ -2066,7 +2113,7 @@ class GuessJacketPlugin(Star):
                 openid = ""
             if openid:
                 return openid != user_id
-        return self._count_qq_bindings(user_id) > 0
+        return self.db.count_qq_bindings(user_id) > 0
 
     def _get_account_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
         """返回用于积分和次数统计的规范化账号 ID 与平台。"""
@@ -2193,6 +2240,22 @@ class GuessJacketPlugin(Star):
             songs = self._get_songs_for_session(session_id)
             round_server = self._server_for_session(session_id)
             while True:
+                if auto_mode:
+                    # 自动模式每轮都会 update_user_play +1，必须在开局前复查，
+                    # 否则 daily_play_limit 只挡住第一局。
+                    can_continue = await asyncio.to_thread(
+                        self.db.can_play_today,
+                        user_id,
+                        daily_limit,
+                        user_platform,
+                    )
+                    if not can_continue:
+                        yield event.plain_result(
+                            f"今天的游戏次数已经用完啦~ 自动猜曲绘已停止。每天最多可以玩{daily_limit}次哦~ ✨"
+                        )
+                        self.auto_quit_flags.add(session_id)
+                        break
+
                 if not songs:
                     yield event.plain_result("歌曲数据未加载，请稍后再试。")
                     return
@@ -2354,15 +2417,8 @@ class GuessJacketPlugin(Star):
                         answerer_id, answerer_platform = self._get_account_identity(answer_event)
                         if self._is_event_user_blacklisted(answer_event, answerer_id):
                             return
-                        daily_limit = self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT)
-                        can_play = await asyncio.to_thread(
-                            self.db.can_play_today,
-                            answerer_id,
-                            daily_limit,
-                            answerer_platform,
-                        )
-                        if not can_play:
-                            return
+                        # 每日次数只限制「开局」，不限制别人答题。
+                        # 旧实现在这里对答题者再查一次，超限就静默 return，答案被吞掉。
 
                         current_time = time.time()
 
@@ -2417,7 +2473,7 @@ class GuessJacketPlugin(Star):
                                     })
 
                 try:
-                    await jacket_waiter(event)
+                    await jacket_waiter(event, session_filter=NonAnswerSkipFilter())
                 except TimeoutError:
                     game_session.game_ended_by_timeout = True
 
@@ -2548,7 +2604,7 @@ class GuessJacketPlugin(Star):
                         controller.stop()
 
                 try:
-                    await gap_waiter(event)
+                    await gap_waiter(event, session_filter=NonAnswerSkipFilter())
                 except TimeoutError:
                     pass
 

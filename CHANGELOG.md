@@ -1,5 +1,14 @@
 # 更新日志
 
+### v1.4.2
+- 答案匹配收紧：去掉任意 1 字符子串命中（输入 e / 世 就能过关），改为精确 → 包含（短侧≥3 字且≥45% 长度）→ 相似度≥0.75，2 字中文标题仍可精确命中。
+- 每日次数只限制开局；移除答题者超限就静默 return 的逻辑，自动模式每轮开局前复查次数，超限时明确提示并停止。
+- _is_bound_qq_sender 兜底分支调用 self.db.count_qq_bindings（原来调用不存在的 self._count_qq_bindings，per_user_replace 下会 AttributeError）。
+- update_user_score / set_custom_name 改为单条 UPSERT，并发开局不再撞 UNIQUE 约束；首次插入的 daily_plays 统一为 0。
+- 全部效果关闭的「无效果局」统一按 1 分结算，与图片处理返回值一致。
+- 题库原始文件与 derived.json 改为原子写（tmp + replace）；derived 读不出时先尝试本地离线重建。
+- 题库下载优先 raw.githubusercontent.com（不占匿名 API 配额），失败再回退 GitHub Contents API / jsDelivr。
+
 ### v1.4.1
 - 修复用「@机器人 + 指令」开局时，插件回复后人格 LLM 又对同一条指令回复一遍的问题：所有指令入口统一关闭 AstrBot 默认 LLM 链路（不影响其他插件继续处理同名指令别名）。
 - 同步 `PLUGIN_VERSION` 与 metadata 版本号。
