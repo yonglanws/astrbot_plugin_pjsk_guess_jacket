@@ -1,5 +1,9 @@
 # 更新日志
 
+### v1.4.4
+- 识别 QQ 官方 Webhook 适配器（qq_official_webhook），与 qq_official 一起归一到本插件的官方平台键；此前 Webhook 模式下绑定解析不生效，分数会按 qq_official_webhook 另记一份。
+- 黑名单/超级用户判定补上 event.extra 里的 mzkbot_openid：per_user_replace 后 sender 已换成绑定 QQ，按 openid 配置的拉黑/管理员权限不再失效。
+
 ### v1.4.3
 - 按用户要求把答案匹配回滚到原逻辑：恢复 `len(answer) >= 1` 的子串命中与 `_similar` / `_fuzzy_match` / `_typo_tolerant_match` 的旧阈值。v1.4.2 收紧后过严，玩家常用的短缩写、半截标题会被判错。
 - 其余 v1.4.2 修复保持不变：每日次数只限开局、UPSERT 写分、无效果局 1 分、题库原子写、raw.githubusercontent 优先、对局 waiter 忽略超长消息。

@@ -73,7 +73,7 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_jacket"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK猜曲绘插件"
-PLUGIN_VERSION = "1.4.3"
+PLUGIN_VERSION = "1.4.4"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_jacket"
 
 
@@ -139,6 +139,9 @@ def _command(*args, **kwargs):
 
 DEFAULT_PLATFORM_NAME = "aiocqhttp"
 OFFICIAL_PLATFORM_NAME = "qq_official"
+# 中央绑定插件同时接受 WebSocket / Webhook 两种官方适配器；插件内部统一
+# 归一到 qq_official，避免同一个人在两种接入方式下被拆成两份数据。
+OFFICIAL_PLATFORM_NAMES = frozenset({OFFICIAL_PLATFORM_NAME, "qq_official_webhook"})
 MAX_BINDINGS_PER_QQ = 2
 OFFICIAL_QID_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 
@@ -1007,7 +1010,10 @@ class JacketDatabaseManager:
 
     @staticmethod
     def _normalize_platform_name(platform_name: Optional[str]) -> str:
-        return str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        value = str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        if value in OFFICIAL_PLATFORM_NAMES:
+            return OFFICIAL_PLATFORM_NAME
+        return value
 
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -2075,10 +2081,24 @@ class GuessJacketPlugin(Star):
             platform_name = getter() if callable(getter) else DEFAULT_PLATFORM_NAME
         except Exception:
             platform_name = DEFAULT_PLATFORM_NAME
-        return str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        name = str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        if name in OFFICIAL_PLATFORM_NAMES:
+            return OFFICIAL_PLATFORM_NAME
+        return name
 
     def _is_qq_official_event(self, event: AstrMessageEvent) -> bool:
         return self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+
+    @staticmethod
+    def _get_event_openid(event: AstrMessageEvent) -> str:
+        """per_user_replace 后原始 openid 只在中央插件的 extra 里。"""
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                return str(getter("mzkbot_openid") or "").strip()
+            except Exception:
+                return ""
+        return ""
 
     def _is_bound_qq_sender(self, event: AstrMessageEvent, user_id: str) -> bool:
         """判断官机事件是否已被中央绑定插件替换为绑定 QQ。"""
@@ -2115,11 +2135,14 @@ class GuessJacketPlugin(Star):
         event: AstrMessageEvent,
         canonical_user_id: Optional[str] = None,
     ) -> bool:
-        raw_user_id = str(event.get_sender_id())
-        return self._is_user_blacklisted(raw_user_id) or (
-            canonical_user_id is not None
-            and self._is_user_blacklisted(canonical_user_id)
-        )
+        # per_user_replace 后 sender 是绑定 QQ，黑名单里写 openid 时必须一起查。
+        candidates = {str(event.get_sender_id())}
+        if canonical_user_id is not None:
+            candidates.add(str(canonical_user_id))
+        openid = self._get_event_openid(event)
+        if openid:
+            candidates.add(openid)
+        return any(self._is_user_blacklisted(uid) for uid in candidates)
 
     def _get_display_name(self, user_id: str, original_name: Optional[str] = None) -> str:
         """获取用户显示名称，黑名单用户显示统一标识"""
@@ -2131,6 +2154,13 @@ class GuessJacketPlugin(Star):
         """检查是否为超级用户"""
         super_users = {str(x) for x in self.config.get("super_users", [])}
         return bool(super_users) and str(user_id) in super_users
+
+    def _is_event_super_user(self, event: AstrMessageEvent) -> bool:
+        candidates = {str(event.get_sender_id())}
+        openid = self._get_event_openid(event)
+        if openid:
+            candidates.add(openid)
+        return any(self._is_super_user(uid) for uid in candidates)
 
     def get_random_song(self) -> Optional[SongInfo]:
         """获取随机歌曲"""
@@ -2864,7 +2894,7 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        if not self._is_super_user(event.get_sender_id()):
+        if not self._is_event_super_user(event):
             yield event.plain_result("只有管理员才能使用此命令哦~")
             return
 
