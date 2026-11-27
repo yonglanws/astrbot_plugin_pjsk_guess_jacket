@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import functools
 import inspect
@@ -10,6 +12,7 @@ import urllib.request
 import urllib.error
 import io
 import re
+from collections import OrderedDict
 from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
@@ -718,46 +721,68 @@ class ImageGenerator:
     ):
         self.font_path = font_path
         self.display_name_resolver = display_name_resolver
-        self.title_font: ImageFont.FreeTypeFont
-        self.header_font: ImageFont.FreeTypeFont
-        self.body_font: ImageFont.FreeTypeFont
-        self.id_font: ImageFont.FreeTypeFont
-        self.medal_font: ImageFont.FreeTypeFont
-        self.option_font: ImageFont.FreeTypeFont
-        self.small_font: ImageFont.FreeTypeFont
-        self.card_title_font: ImageFont.FreeTypeFont
-        self.card_subtitle_font: ImageFont.FreeTypeFont
-        self._load_fonts()
+        self._font_cache: OrderedDict[tuple[str, int], ImageFont.FreeTypeFont] = OrderedDict()
+        self._font_cache_max = 16
 
-    def _load_fonts(self):
-        """加载排行榜字体，字号与猜卡面排行榜保持一致"""
-        default_font = ImageFont.load_default()
-
+    def _get_font(self, size: int) -> ImageFont.FreeTypeFont:
+        """按需懒加载并去重字体，避免启动期重复 mmap .ttf。"""
+        key = (str(self.font_path or ""), int(size))
+        cached = self._font_cache.get(key)
+        if cached is not None:
+            self._font_cache.move_to_end(key)
+            return cached
+        font = None
         if self.font_path and self.font_path.exists():
             try:
-                self.title_font = ImageFont.truetype(str(self.font_path), 48)
-                self.header_font = ImageFont.truetype(str(self.font_path), 28)
-                self.body_font = ImageFont.truetype(str(self.font_path), 26)
-                self.id_font = ImageFont.truetype(str(self.font_path), 16)
-                self.medal_font = ImageFont.truetype(str(self.font_path), 36)
-                self.option_font = self.body_font
-                self.small_font = self.id_font
-                self.card_title_font = self.body_font
-                self.card_subtitle_font = self.id_font
-                return
+                font = ImageFont.truetype(str(self.font_path), int(size))
             except Exception as e:
                 logger.error(f"Failed to load fonts: {e}")
+        if font is None:
+            font = ImageFont.load_default()
+        self._font_cache[key] = font
+        self._font_cache.move_to_end(key)
+        while len(self._font_cache) > self._font_cache_max:
+            self._font_cache.popitem(last=False)
+        return font
 
-        self.title_font = default_font
-        self.header_font = default_font
-        self.body_font = default_font
-        self.id_font = default_font
-        self.medal_font = default_font
-        self.option_font = default_font
-        self.small_font = default_font
-        self.card_title_font = default_font
-        self.card_subtitle_font = default_font
-        logger.warning("Using default font")
+    def clear_fonts(self) -> None:
+        self._font_cache.clear()
+
+    @property
+    def title_font(self):
+        return self._get_font(48)
+
+    @property
+    def header_font(self):
+        return self._get_font(28)
+
+    @property
+    def body_font(self):
+        return self._get_font(26)
+
+    @property
+    def id_font(self):
+        return self._get_font(16)
+
+    @property
+    def medal_font(self):
+        return self._get_font(36)
+
+    @property
+    def option_font(self):
+        return self.body_font
+
+    @property
+    def small_font(self):
+        return self.id_font
+
+    @property
+    def card_title_font(self):
+        return self.body_font
+
+    @property
+    def card_subtitle_font(self):
+        return self.id_font
 
     def _get_text_width(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
         """获取文本宽度"""
@@ -1019,8 +1044,16 @@ class JacketDatabaseManager:
         self.db_path = db_path
         self._init_db()
 
-    def _init_db(self):
+    def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA cache_size=-2048")
+        return conn
+
+    def _init_db(self):
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             cursor.execute("""
@@ -1109,7 +1142,7 @@ class JacketDatabaseManager:
             conn.close()
 
     def get_user_stats(self, user_id: str, platform_name: Optional[str] = None) -> Optional[tuple]:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             if platform_name is None:
@@ -1129,7 +1162,7 @@ class JacketDatabaseManager:
             conn.close()
 
     def get_user_rank(self, score: int) -> int:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM jacket_user_stats WHERE score > ?", (score,))
@@ -1142,7 +1175,7 @@ class JacketDatabaseManager:
         if platform != OFFICIAL_PLATFORM_NAME:
             return str(user_id)
 
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             row = conn.execute(
                 "SELECT qq_user_id FROM jacket_account_bindings "
@@ -1157,7 +1190,7 @@ class JacketDatabaseManager:
         platform = self._normalize_platform_name(platform_name)
         if platform != OFFICIAL_PLATFORM_NAME:
             return False
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             return conn.execute(
                 "SELECT 1 FROM jacket_account_bindings "
@@ -1169,7 +1202,7 @@ class JacketDatabaseManager:
 
     def count_qq_bindings(self, qq_user_id: str) -> int:
         """统计某个普通 QQ 号已绑定的官方账号数量（上限 MAX_BINDINGS_PER_QQ）。"""
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             row = conn.execute(
                 "SELECT COUNT(*) FROM jacket_account_bindings "
@@ -1188,7 +1221,7 @@ class JacketDatabaseManager:
     ):
         today = time.strftime("%Y-%m-%d")
         platform = self._normalize_platform_name(platform_name)
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
@@ -1222,7 +1255,7 @@ class JacketDatabaseManager:
         today = time.strftime("%Y-%m-%d")
         platform = self._normalize_platform_name(platform_name)
         correct_increment = 1 if correct else 0
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             # 单条 UPSERT：旧实现先 SELECT 再 INSERT，并发开局/答题会撞主键，
@@ -1255,7 +1288,7 @@ class JacketDatabaseManager:
             return True
         today = time.strftime("%Y-%m-%d")
         platform = self._normalize_platform_name(platform_name)
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             cursor.execute(
@@ -1290,7 +1323,7 @@ class JacketDatabaseManager:
         ):
             return False
 
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
@@ -1417,7 +1450,7 @@ class JacketDatabaseManager:
         if platform != OFFICIAL_PLATFORM_NAME or not source_id:
             return False
 
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
@@ -1452,7 +1485,7 @@ class JacketDatabaseManager:
     ) -> bool:
         today = time.strftime("%Y-%m-%d")
         platform = self._normalize_platform_name(platform_name)
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             if custom_name:
@@ -1482,7 +1515,7 @@ class JacketDatabaseManager:
             conn.close()
 
     def get_ranking(self, limit: int) -> list[tuple]:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = self._connect()
         try:
             cursor = conn.cursor()
             cursor.execute(
@@ -1782,6 +1815,7 @@ class GuessJacketPlugin(Star):
         self.master_data = MasterDataService(
             self.plugin_data_path,
             update_interval_hours=int(config.get("update_interval_hours", 24)),
+            shared_cache_dir=config.get("shared_masterdata_dir"),
         )
         self.master_data.on_songs_updated = self._on_master_updated
 
@@ -2448,7 +2482,7 @@ class GuessJacketPlugin(Star):
                                 async def stop_after_delay():
                                     await asyncio.sleep(reward_valid_time)
                                     controller.stop()
-                                asyncio.create_task(stop_after_delay())
+                                self._track_task(asyncio.create_task(stop_after_delay()))
                             else:
                                 controller.stop()
                         else:
@@ -2943,6 +2977,7 @@ class GuessJacketPlugin(Star):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
         self.session_locks.clear()
+        self.image_generator.clear_fonts()
 
         try:
             await self.master_data.terminate()
