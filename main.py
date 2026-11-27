@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import json
 import random
+import threading
 import time
 import os
 import sqlite3
@@ -12,15 +14,21 @@ import urllib.request
 import urllib.error
 import io
 import re
+import uuid
 from collections import OrderedDict
 from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from pilmoji import Pilmoji
+
+try:
+    import aiohttp
+except ImportError:  # pragma: no cover - fallback when aiohttp unavailable
+    aiohttp = None  # type: ignore[assignment]
 
 from astrbot.api import logger
 
@@ -76,8 +84,85 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_jacket"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK猜曲绘插件"
-PLUGIN_VERSION = "1.4.4"
+PLUGIN_VERSION = "1.4.5"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_jacket"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """使用唯一临时文件原子落盘，失败时清理残留临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sanitize_single_line(text: object, fallback: str = "") -> str:
+    cleaned = " ".join(str(text or "").split())
+    return cleaned if cleaned else fallback
+
+
+def _has_emoji_or_non_bmp(text: str) -> bool:
+    """判断文本是否含 Emoji / 非 BMP 字符；纯 ASCII/CJK 跳过 Pilmoji 远端拉取。"""
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp > 0xFFFF
+            or 0x2600 <= cp <= 0x27BF
+            or 0x2300 <= cp <= 0x23FF
+            or cp in (0xFE0F, 0x200D, 0x20E3)
+        ):
+            return True
+    return False
+
+
+def _is_at_bot_event(event: AstrMessageEvent) -> bool:
+    """判断消息是否 @ 了本机器人（私聊/C2C 直接放行，群聊要求存在指向机器人的 At）。"""
+    if not event.get_group_id():
+        return True
+    msg_obj = getattr(event, "message_obj", None)
+    self_id = str(getattr(msg_obj, "self_id", "") or "").strip()
+    for comp in getattr(msg_obj, "message", None) or []:
+        if isinstance(comp, Comp.At):
+            comp_qq = str(getattr(comp, "qq", ""))
+            if not self_id or comp_qq == self_id:
+                return True
+    return False
+
+
+def _is_unrelated_command_event(event: AstrMessageEvent, text: str) -> bool:
+    """检查 AstrBot 4.30 WakingCheckStage 已激活的命令处理器，放行无关指令。"""
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return False
+    try:
+        handlers = getter("activated_handlers")
+    except Exception:
+        return False
+    if not handlers:
+        return False
+    is_bare_numeric_slash = bool(re.fullmatch(r"/[0-9]{1,2}", text))
+    for handler in handlers:
+        filters = getattr(handler, "event_filters", None) or getattr(handler, "filters", None) or ()
+        for flt in filters:
+            cls_name = type(flt).__name__
+            if cls_name in ("CommandFilter", "CommandGroupFilter"):
+                return True
+            if (
+                cls_name == "RegexFilter"
+                and text.startswith("/")
+                and not is_bare_numeric_slash
+            ):
+                return True
+    return False
 
 
 def _suppress_default_llm(event) -> None:
@@ -125,8 +210,9 @@ def _command(*args, **kwargs):
             @functools.wraps(func)
             async def asyncgen_wrapper(self, event, *f_args, **f_kwargs):
                 _suppress_default_llm(event)
-                async for item in func(self, event, *f_args, **f_kwargs):
-                    yield item
+                async with contextlib.aclosing(func(self, event, *f_args, **f_kwargs)) as gen:
+                    async for item in gen:
+                        yield item
 
             return register_command(asyncgen_wrapper)
 
@@ -205,7 +291,7 @@ class JacketGameSession:
 class Config:
     """配置常量"""
     DEFAULT_TIMEOUT = 30
-    DEFAULT_COOLDOWN = 30
+    DEFAULT_COOLDOWN = 10
     DEFAULT_DAILY_LIMIT = 10
     MAX_JACKET_LOAD_ATTEMPTS = 5
     CLEANUP_INTERVAL = 3600
@@ -301,12 +387,32 @@ class LocalDataManager:
         self.name_to_id_map: dict[str, int] = {}
         self.id_to_name_map: dict[int, str] = {}
         self.aliases_map: dict[int, list[str]] = {}
+        self._known_names_lower: set[str] = set()
+        self._bundled_cn_map: dict[int, str] = {}
+        self._bundled_aliases_map: dict[int, list[str]] = {}
         self._load_local_data()
 
+    def _rebuild_known_names_index(self) -> None:
+        """预构建规范化小写名称与别名集合，使 is_known_song_name 为 O(1) 查询。"""
+        known: set[str] = set()
+        for name in self.name_to_id_map:
+            cleaned = str(name).strip().lower()
+            if cleaned:
+                known.add(cleaned)
+        for aliases in self.aliases_map.values():
+            for alias in aliases:
+                cleaned = str(alias).strip().lower()
+                if cleaned:
+                    known.add(cleaned)
+        self._known_names_lower = known
+
     def _load_local_data(self):
-        """从本地 JSON 文件加载数据"""
+        """从本地 JSON 文件加载数据并留存内置翻译/别名兜底快照"""
         self._load_songs_data()
         self._load_aliases_data()
+        self._bundled_cn_map = dict(self.cn_map)
+        self._bundled_aliases_map = {mid: list(al) for mid, al in self.aliases_map.items()}
+        self._rebuild_known_names_index()
 
     def _load_songs_data(self):
         """加载 songs.json 中的中文翻译数据"""
@@ -395,18 +501,13 @@ class LocalDataManager:
         return self.name_to_id_map.get(name)
 
     def is_known_song_name(self, answer: str) -> bool:
-        """判断输入是否精确命中任一歌曲的中文名/原名/别名（用于区分真实作答与闲聊）"""
+        """判断输入是否精确命中任一歌曲的中文名/原名/别名（O(1) 集合查询）"""
         answer_key = answer.strip().lower()
         if not answer_key:
             return False
-        for name in self.name_to_id_map:
-            if name.lower() == answer_key:
-                return True
-        for aliases in self.aliases_map.values():
-            for alias in aliases:
-                if alias.strip().lower() == answer_key:
-                    return True
-        return False
+        if not self._known_names_lower and (self.name_to_id_map or self.aliases_map):
+            self._rebuild_known_names_index()
+        return answer_key in self._known_names_lower
 
     def get_aliases(self, music_id: int) -> list[str]:
         """获取歌曲的所有别名"""
@@ -593,7 +694,9 @@ class LocalDataManager:
         self._load_local_data()
 
     def apply_master_songs(self, songs: list, replace: bool = False) -> None:
-        """用 master 同步数据重建歌名/翻译/别名映射（覆盖两服并集）。"""
+        """用 master 同步数据重建歌名/翻译/别名映射；若远端翻译/别名缺失则保留内置数据兜底。"""
+        fallback_cn = dict(self._bundled_cn_map)
+        fallback_aliases = {mid: list(al) for mid, al in self._bundled_aliases_map.items()}
         if replace:
             self.cn_map.clear()
             self.name_to_id_map.clear()
@@ -601,18 +704,23 @@ class LocalDataManager:
             self.aliases_map.clear()
         for song in songs:
             mid = song.get("id")
-            title = song.get("title")
+            title = _sanitize_single_line(song.get("title"))
             if mid is None or not title:
                 continue
             self.id_to_name_map[mid] = title
             self.name_to_id_map[title] = mid
-            cn = song.get("cn")
+            cn = _sanitize_single_line(song.get("cn"))
+            if not cn or cn == title:
+                cn = fallback_cn.get(mid) or cn
             if cn:
                 self.cn_map[mid] = cn
                 self.name_to_id_map[cn] = mid
-            aliases = song.get("aliases") or []
+            aliases = list(song.get("aliases") or [])
+            if not aliases and mid in fallback_aliases:
+                aliases = list(fallback_aliases[mid])
             if aliases:
-                self.aliases_map[mid] = list(aliases)
+                self.aliases_map[mid] = aliases
+        self._rebuild_known_names_index()
 
     def get_all_songs(self) -> list[SongInfo]:
         """获取所有歌曲列表"""
@@ -627,16 +735,95 @@ class LocalDataManager:
 
 
 class CloudJacketLoader:
-    """按题库服务器加载并缓存曲绘。"""
+    """按题库服务器加载并缓存曲绘（复用 aiohttp 连接池、原子落盘、有界 LRU 磁盘缓存）。"""
     MAX_FILE_SIZE = 10 * 1024 * 1024
     MAX_IMAGE_DIMENSION = 4096
     MAX_PIXELS = 50 * 1024 * 1024
+    DEFAULT_MAX_CACHE_MB = 150
+    PRUNE_TARGET_RATIO = 0.8
+    PRUNE_INTERVAL_SECONDS = 60.0
+    MTIME_TOUCH_INTERVAL_SECONDS = 3600.0
 
     def __init__(self, cache_dir: Optional[Path] = None, config=None):
         self.cache_dir = cache_dir
         self.config = config or {}
+        self._session = None
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._session_lock: Optional[asyncio.Lock] = None
+        self._session_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._prune_lock = threading.Lock()
+        self._last_prune_ts: float = 0.0
+        self.max_cache_bytes: Optional[int] = None
         if cache_dir:
             cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _effective_max_cache_bytes(self) -> int:
+        if self.max_cache_bytes is not None:
+            return max(0, int(self.max_cache_bytes))
+        raw = self.config.get("jacket_cache_max_mb", self.DEFAULT_MAX_CACHE_MB)
+        try:
+            mb = float(self.DEFAULT_MAX_CACHE_MB if raw is None or raw == "" else raw)
+        except (TypeError, ValueError):
+            mb = float(self.DEFAULT_MAX_CACHE_MB)
+        if mb <= 0:
+            return 0
+        return int(mb * 1024 * 1024)
+
+    def _get_session_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._session_lock is None or self._session_lock_loop is not loop:
+            self._session_lock = asyncio.Lock()
+            self._session_lock_loop = loop
+        return self._session_lock
+
+    async def _get_session(self):
+        if aiohttp is None:
+            return None
+        loop = asyncio.get_running_loop()
+        if (
+            self._session is not None
+            and not self._session.closed
+            and self._session_loop is loop
+        ):
+            return self._session
+        async with self._get_session_lock():
+            if (
+                self._session is not None
+                and not self._session.closed
+                and self._session_loop is loop
+            ):
+                return self._session
+            if self._session is not None and not self._session.closed:
+                if self._session_loop is loop:
+                    try:
+                        await self._session.close()
+                    except Exception:
+                        pass
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15, connect=5),
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            self._session_loop = loop
+            return self._session
+
+    async def close(self) -> None:
+        """关闭复用的 aiohttp ClientSession。"""
+        session = self._session
+        session_loop = self._session_loop
+        self._session = None
+        self._session_loop = None
+        if session is not None and not session.closed:
+            try:
+                cur_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_loop = None
+            if session_loop is None or session_loop is cur_loop:
+                try:
+                    await session.close()
+                except Exception as exc:
+                    logger.warning(f"关闭曲绘下载会话失败: {exc}")
+
+    terminate = close
 
     def _format_jacket_id(self, music_id: int) -> str:
         """格式化曲绘 ID：1-99 补零至三位，其余保持原样。"""
@@ -652,60 +839,238 @@ class CloudJacketLoader:
         jacket_id = self._format_jacket_id(music_id)
         return f"{base_url}/music/jacket/jacket_s_{jacket_id}/jacket_s_{jacket_id}.png"
 
-    def load_jacket_image(self, music_id: int, server: str = SERVER_JP) -> Optional[Image.Image]:
-        """从云端加载曲绘图片"""
-        if self.cache_dir:
-            cache_file = self.cache_dir / f"{server}_{music_id}.png"
-            if cache_file.exists():
-                try:
-                    with Image.open(cache_file) as img:
-                        return img.copy()
-                except Exception as e:
-                    logger.warning(f"Failed to load cached jacket: {e}")
+    def _cache_file_for(self, music_id: int, server: str = SERVER_JP) -> Optional[Path]:
+        if not self.cache_dir:
+            return None
+        return self.cache_dir / f"{server}_{music_id}.png"
+
+    @classmethod
+    def _touch_mtime_throttled(cls, path: Path, st_mtime: float) -> None:
+        now = time.time()
+        if now - st_mtime > cls.MTIME_TOUCH_INTERVAL_SECONDS:
+            try:
+                os.utime(path, (now, now))
+            except OSError:
+                pass
+
+    def prune_cache_sync(self, *, force: bool = False) -> int:
+        """按最近使用时间 (mtime/atime) 淘汰超限曲绘缓存，直到降至上限 80%。"""
+        if not self.cache_dir or not self.cache_dir.exists():
+            return 0
+        limit = self._effective_max_cache_bytes()
+        if limit <= 0:
+            return 0
+        with self._prune_lock:
+            now_mono = time.monotonic()
+            if not force and (now_mono - self._last_prune_ts) < self.PRUNE_INTERVAL_SECONDS:
+                return 0
+            self._last_prune_ts = now_mono
+            now = time.time()
+            entries: list[tuple[float, int, Path]] = []
+            total = 0
+            try:
+                for path in self.cache_dir.iterdir():
+                    if not path.is_file():
+                        continue
                     try:
-                        cache_file.unlink()
-                    except Exception:
-                        pass
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    if ".tmp" in path.name:
+                        if now - st.st_mtime > 600:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        continue
+                    entries.append((max(st.st_mtime, st.st_atime), st.st_size, path))
+                    total += st.st_size
+            except OSError:
+                return 0
+            if total <= limit:
+                return 0
+            target = int(limit * self.PRUNE_TARGET_RATIO)
+            entries.sort(key=lambda item: item[0])
+            removed = 0
+            for _, size, path in entries:
+                if total <= target:
+                    break
+                try:
+                    path.unlink(missing_ok=True)
+                    total -= size
+                    removed += 1
+                except OSError:
+                    continue
+            if removed:
+                logger.info(
+                    f"[猜曲绘] 曲绘缓存 LRU 清理完成，删除 {removed} 个文件，"
+                    f"当前约 {total / 1024 / 1024:.1f} MB。"
+                )
+            return removed
+
+    async def prune_cache(self, *, force: bool = False) -> int:
+        """异步在工作线程执行曲绘缓存 LRU 清理。"""
+        return await asyncio.to_thread(self.prune_cache_sync, force=force)
+
+    @staticmethod
+    def _atomic_save_png(img: Image.Image, target: Path, raw_png_bytes: Optional[bytes] = None) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp.png"
+        )
+        try:
+            if raw_png_bytes:
+                tmp.write_bytes(raw_png_bytes)
+            else:
+                img.save(tmp, format="PNG", optimize=True)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _load_cached_image_sync(self, cache_file: Optional[Path]) -> Optional[Image.Image]:
+        if not cache_file or not cache_file.exists():
+            return None
+        try:
+            st = cache_file.stat()
+            with Image.open(cache_file) as img:
+                img.load()
+                copy = img.copy()
+            self._touch_mtime_throttled(cache_file, st.st_mtime)
+            return copy
+        except Exception as e:
+            logger.warning(f"Failed to load cached jacket: {e}")
+            try:
+                cache_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return None
+
+    def _decode_and_cache_sync(
+        self,
+        img_data: bytes,
+        music_id: int,
+        cache_file: Optional[Path],
+    ) -> Optional[Image.Image]:
+        with Image.open(io.BytesIO(img_data)) as opened:
+            width, height = opened.size
+            if width > self.MAX_IMAGE_DIMENSION or height > self.MAX_IMAGE_DIMENSION:
+                logger.warning(f"Image dimensions too large for music_id {music_id}: {width}x{height}")
+                return None
+            if width * height > self.MAX_PIXELS:
+                logger.warning(f"Image pixel count too large for music_id {music_id}: {width * height}")
+                return None
+            is_png = (opened.format or "").upper() == "PNG"
+            opened.load()
+            result = opened.copy()
+
+        if cache_file:
+            try:
+                self._atomic_save_png(result, cache_file, raw_png_bytes=img_data if is_png else None)
+                self.prune_cache_sync(force=False)
+            except Exception as e:
+                logger.warning(f"Failed to cache jacket: {e}")
+        return result
+
+    def _download_bytes_sync(self, url: str, music_id: int) -> Optional[bytes]:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            content_length = response.headers.get("Content-Length") if response.headers else None
+            if content_length:
+                try:
+                    if int(content_length) > self.MAX_FILE_SIZE:
+                        logger.warning(f"Image Content-Length too large for music_id {music_id}: {content_length}")
+                        return None
+                except ValueError:
+                    pass
+            chunks: list[bytes] = []
+            total_size = 0
+            while True:
+                chunk = response.read(8192)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > self.MAX_FILE_SIZE:
+                    logger.warning(f"Image file too large for music_id {music_id}: {total_size} bytes")
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    async def _download_bytes_async(self, url: str, music_id: int) -> Optional[bytes]:
+        session = await self._get_session()
+        if session is None:
+            return await asyncio.to_thread(self._download_bytes_sync, url, music_id)
+        async with session.get(url) as response:
+            if response.status != 200:
+                logger.warning(
+                    f"Failed to download jacket for music_id {music_id}: HTTP {response.status}"
+                )
+                return None
+            content_length = response.headers.get("Content-Length")
+            if content_length:
+                try:
+                    if int(content_length) > self.MAX_FILE_SIZE:
+                        logger.warning(
+                            f"Image Content-Length too large for music_id {music_id}: {content_length}"
+                        )
+                        return None
+                except ValueError:
+                    pass
+            buf = bytearray()
+            async for chunk in response.content.iter_chunked(8192):
+                buf.extend(chunk)
+                if len(buf) > self.MAX_FILE_SIZE:
+                    logger.warning(
+                        f"Image file too large for music_id {music_id}: {len(buf)} bytes"
+                    )
+                    return None
+            return bytes(buf)
+
+    def load_jacket_image(self, music_id: int, server: str = SERVER_JP) -> Optional[Image.Image]:
+        """同步加载曲绘图片（保留向后兼容；异步路径请调用 load_jacket_image_async）。"""
+        cache_file = self._cache_file_for(music_id, server)
+        cached = self._load_cached_image_sync(cache_file)
+        if cached is not None:
+            return cached
 
         url = self.get_jacket_url(music_id, server)
         if not url:
             return None
 
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=10) as response:
-                chunks = []
-                total_size = 0
-                while True:
-                    chunk = response.read(8192)
-                    if not chunk:
-                        break
-                    total_size += len(chunk)
-                    if total_size > self.MAX_FILE_SIZE:
-                        logger.warning(f"Image file too large for music_id {music_id}: {total_size} bytes")
-                        return None
-                    chunks.append(chunk)
+            img_data = self._download_bytes_sync(url, music_id)
+            if not img_data:
+                return None
+            return self._decode_and_cache_sync(img_data, music_id, cache_file)
+        except Exception as e:
+            logger.warning(f"Failed to load jacket from cloud for music_id {music_id}: {e}")
+            return None
 
-                img_data = b''.join(chunks)
-                img = Image.open(io.BytesIO(img_data))
+    async def load_jacket_image_async(
+        self, music_id: int, server: str = SERVER_JP
+    ) -> Optional[Image.Image]:
+        """异步复用 aiohttp 连接池加载曲绘，并在工作线程解码与原子缓存。"""
+        cache_file = self._cache_file_for(music_id, server)
+        cached = await asyncio.to_thread(self._load_cached_image_sync, cache_file)
+        if cached is not None:
+            return cached
 
-                width, height = img.size
-                if width > self.MAX_IMAGE_DIMENSION or height > self.MAX_IMAGE_DIMENSION:
-                    logger.warning(f"Image dimensions too large for music_id {music_id}: {width}x{height}")
-                    return None
+        url = self.get_jacket_url(music_id, server)
+        if not url:
+            return None
 
-                if width * height > self.MAX_PIXELS:
-                    logger.warning(f"Image pixel count too large for music_id {music_id}: {width * height}")
-                    return None
-
-                if self.cache_dir:
-                    try:
-                        cache_file = self.cache_dir / f"{server}_{music_id}.png"
-                        img.save(cache_file)
-                    except Exception as e:
-                        logger.warning(f"Failed to cache jacket: {e}")
-
-                return img
+        try:
+            img_data = await self._download_bytes_async(url, music_id)
+            if not img_data:
+                return None
+            return await asyncio.to_thread(
+                self._decode_and_cache_sync, img_data, music_id, cache_file
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to load jacket from cloud for music_id {music_id}: {e}")
             return None
@@ -714,6 +1079,8 @@ class CloudJacketLoader:
 class ImageGenerator:
     """图片生成器"""
 
+    PILMOJI_COOLDOWN_SECONDS = 120.0
+
     def __init__(
         self,
         font_path: Optional[Path] = None,
@@ -721,16 +1088,20 @@ class ImageGenerator:
     ):
         self.font_path = font_path
         self.display_name_resolver = display_name_resolver
+        self._font_lock = threading.Lock()
         self._font_cache: OrderedDict[tuple[str, int], ImageFont.FreeTypeFont] = OrderedDict()
         self._font_cache_max = 16
+        self._pilmoji_lock = threading.Lock()
+        self._pilmoji_disabled_until: float = 0.0
 
     def _get_font(self, size: int) -> ImageFont.FreeTypeFont:
-        """按需懒加载并去重字体，避免启动期重复 mmap .ttf。"""
+        """线程安全地按需懒加载并去重字体，避免启动期重复 mmap .ttf。"""
         key = (str(self.font_path or ""), int(size))
-        cached = self._font_cache.get(key)
-        if cached is not None:
-            self._font_cache.move_to_end(key)
-            return cached
+        with self._font_lock:
+            cached = self._font_cache.get(key)
+            if cached is not None:
+                self._font_cache.move_to_end(key)
+                return cached
         font = None
         if self.font_path and self.font_path.exists():
             try:
@@ -739,14 +1110,73 @@ class ImageGenerator:
                 logger.error(f"Failed to load fonts: {e}")
         if font is None:
             font = ImageFont.load_default()
-        self._font_cache[key] = font
-        self._font_cache.move_to_end(key)
-        while len(self._font_cache) > self._font_cache_max:
-            self._font_cache.popitem(last=False)
-        return font
+        with self._font_lock:
+            existing = self._font_cache.get(key)
+            if existing is not None:
+                self._font_cache.move_to_end(key)
+                return existing
+            self._font_cache[key] = font
+            self._font_cache.move_to_end(key)
+            while len(self._font_cache) > self._font_cache_max:
+                self._font_cache.popitem(last=False)
+            return font
 
     def clear_fonts(self) -> None:
-        self._font_cache.clear()
+        with self._font_lock:
+            self._font_cache.clear()
+
+    def _is_pilmoji_available(self) -> bool:
+        with self._pilmoji_lock:
+            return time.monotonic() >= self._pilmoji_disabled_until
+
+    def _trip_pilmoji_breaker(self, exc: Exception) -> None:
+        now = time.monotonic()
+        with self._pilmoji_lock:
+            already_open = now < self._pilmoji_disabled_until
+            self._pilmoji_disabled_until = now + self.PILMOJI_COOLDOWN_SECONDS
+        if not already_open:
+            logger.warning(
+                f"[猜曲绘] Pilmoji 绘制失败，已降级为 Pillow 并熔断 {int(self.PILMOJI_COOLDOWN_SECONDS)}s: {exc}"
+            )
+
+    @staticmethod
+    def _measure_text_pillow(text: str, font) -> tuple[int, int]:
+        safe_text = _sanitize_single_line(text)
+        if not safe_text:
+            return 0, 0
+        bbox = font.getbbox(safe_text)
+        return max(0, int(bbox[2] - bbox[0])), max(0, int(bbox[3] - bbox[1]))
+
+    def _draw_text_safe(
+        self,
+        draw: ImageDraw.ImageDraw,
+        pilmoji: Optional[Any],
+        xy: tuple[int, int],
+        text: str,
+        *,
+        font,
+        fill,
+        anchor: Optional[str] = None,
+        emoji_position_offset: tuple[int, int] = (0, 0),
+    ) -> None:
+        safe_text = _sanitize_single_line(text)
+        if not safe_text:
+            return
+        if pilmoji is not None and _has_emoji_or_non_bmp(safe_text) and self._is_pilmoji_available():
+            try:
+                kwargs: dict[str, Any] = {"font": font, "fill": fill}
+                if anchor is not None:
+                    kwargs["anchor"] = anchor
+                if emoji_position_offset != (0, 0):
+                    kwargs["emoji_position_offset"] = emoji_position_offset
+                pilmoji.text(xy, safe_text, **kwargs)
+                return
+            except Exception as exc:
+                self._trip_pilmoji_breaker(exc)
+        draw_kwargs: dict[str, Any] = {"font": font, "fill": fill}
+        if anchor is not None:
+            draw_kwargs["anchor"] = anchor
+        draw.text(xy, safe_text, **draw_kwargs)
 
     @property
     def title_font(self):
@@ -802,7 +1232,11 @@ class ImageGenerator:
         return text
 
     def create_ranking_image(self, rows: list[tuple], output_dir: Path) -> Optional[str]:
-        """渲染与猜卡面排行榜一致的横向表格图片"""
+        """渲染与猜卡面排行榜一致的横向表格图片（带 Pilmoji 异常降级熔断与 PIL 释放）"""
+        img_rgb: Optional[Image.Image] = None
+        img_rgba: Optional[Image.Image] = None
+        white_overlay: Optional[Image.Image] = None
+        img: Optional[Image.Image] = None
         try:
             width = 850
             base_height = 250
@@ -811,19 +1245,26 @@ class ImageGenerator:
 
             bg_color_start = (230, 240, 255)
             bg_color_end = (200, 210, 240)
-            img = Image.new("RGB", (width, height), bg_color_start)
-            draw_bg = ImageDraw.Draw(img)
+            img_rgb = Image.new("RGB", (width, height), bg_color_start)
+            draw_bg = ImageDraw.Draw(img_rgb)
             for y in range(height):
                 r = int(bg_color_start[0] + (bg_color_end[0] - bg_color_start[0]) * y / height)
                 g = int(bg_color_start[1] + (bg_color_end[1] - bg_color_start[1]) * y / height)
                 b = int(bg_color_start[2] + (bg_color_end[2] - bg_color_start[2]) * y / height)
                 draw_bg.line([(0, y), (width, y)], fill=(r, g, b))
 
-            if img.mode != "RGBA":
-                img = img.convert("RGBA")
+            img_rgba = img_rgb.convert("RGBA")
+            img_rgb.close()
+            img_rgb = None
 
-            white_overlay = Image.new("RGBA", img.size, (255, 255, 255, 100))
-            img = Image.alpha_composite(img, white_overlay)
+            white_overlay = Image.new("RGBA", img_rgba.size, (255, 255, 255, 100))
+            img = Image.alpha_composite(img_rgba, white_overlay)
+            img_rgba.close()
+            img_rgba = None
+            white_overlay.close()
+            white_overlay = None
+
+            draw = ImageDraw.Draw(img)
 
             title_text = "PJSK猜曲绘排行榜"
             font_color = (30, 30, 50)
@@ -832,20 +1273,37 @@ class ImageGenerator:
             score_color = (235, 120, 20)
             accuracy_color = (0, 128, 128)
 
-            with Pilmoji(img) as pilmoji:
+            title_font = self.title_font
+            header_font = self.header_font
+            body_font = self.body_font
+            id_font = self.id_font
+            medal_font = self.medal_font
+
+            pilmoji_ctx = contextlib.nullcontext(None)
+            if self._is_pilmoji_available():
+                try:
+                    pilmoji_ctx = Pilmoji(img)
+                except Exception as exc:
+                    self._trip_pilmoji_breaker(exc)
+
+            with pilmoji_ctx as pilmoji:
                 center_x, title_y = int(width / 2), 80
-                pilmoji.text(
+                self._draw_text_safe(
+                    draw,
+                    pilmoji,
                     (center_x + 2, title_y + 2),
                     title_text,
-                    font=self.title_font,
+                    font=title_font,
                     fill=shadow_color,
                     anchor="mm",
                     emoji_position_offset=(0, 6),
                 )
-                pilmoji.text(
+                self._draw_text_safe(
+                    draw,
+                    pilmoji,
                     (center_x, title_y),
                     title_text,
-                    font=self.title_font,
+                    font=title_font,
                     fill=font_color,
                     anchor="mm",
                     emoji_position_offset=(0, 6),
@@ -853,61 +1311,88 @@ class ImageGenerator:
 
                 headers = ["排名", "玩家", "总分", "正确率", "总次数"]
                 col_positions_header = [40, 150, 500, 610, 720]
-                title_height = pilmoji.getsize(title_text, font=self.title_font)[1]
+                title_height = self._measure_text_pillow(title_text, title_font)[1]
                 current_y = title_y + int(title_height / 2) + 45
                 for header in headers:
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (col_positions_header.pop(0), current_y),
                         header,
-                        font=self.header_font,
+                        font=header_font,
                         fill=header_color,
                     )
 
                 current_y += 55
                 rank_icons = ["🥇", "🥈", "🥉"]
+                rank_fallback_colors = [
+                    (230, 175, 25),
+                    (145, 155, 170),
+                    (195, 120, 55),
+                ]
 
                 for i, row in enumerate(rows):
-                    user_id, user_name, custom_name, score, attempts, correct_attempts = (
-                        str(row[0]), row[1], row[2], str(row[3]), str(row[4]), row[5]
-                    )
+                    user_id = str(row[0])
+                    user_name = _sanitize_single_line(row[1], "未知用户")
+                    custom_name = _sanitize_single_line(row[2]) if row[2] else ""
+                    score = str(row[3] or 0)
+                    attempts_int = int(row[4] or 0)
+                    attempts = str(attempts_int)
+                    correct_attempts = int(row[5] or 0)
                     is_unbound_official = len(row) > 6 and bool(row[6])
                     preferred_name = custom_name if custom_name else user_name
                     if self.display_name_resolver:
                         display_name = self.display_name_resolver(user_id, preferred_name)
                     else:
                         display_name = preferred_name if preferred_name else "未知用户"
-                    accuracy = f"{(correct_attempts * 100 / int(attempts) if int(attempts) > 0 else 0):.1f}%"
+                    display_name = _sanitize_single_line(display_name, "未知用户")
+                    accuracy = f"{(correct_attempts * 100 / attempts_int if attempts_int > 0 else 0):.1f}%"
 
                     rank = i + 1
                     col_positions = [40, 150, 500, 610, 720]
                     rank_num_align_x = 130
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (rank_num_align_x, current_y),
                         str(rank),
-                        font=self.body_font,
+                        font=body_font,
                         fill=font_color,
                         anchor="ra",
                     )
 
                     if i < 3:
-                        pilmoji.text(
-                            (col_positions[0], current_y - 30),
-                            rank_icons[i],
-                            font=self.medal_font,
-                            fill=font_color,
-                        )
+                        if pilmoji is not None and self._is_pilmoji_available():
+                            try:
+                                pilmoji.text(
+                                    (col_positions[0], current_y - 30),
+                                    rank_icons[i],
+                                    font=medal_font,
+                                    fill=font_color,
+                                )
+                            except Exception as exc:
+                                self._trip_pilmoji_breaker(exc)
+                                draw.text(
+                                    (col_positions[0], current_y),
+                                    f"#{rank}",
+                                    font=body_font,
+                                    fill=rank_fallback_colors[i],
+                                )
+                        else:
+                            draw.text(
+                                (col_positions[0], current_y),
+                                f"#{rank}",
+                                font=body_font,
+                                fill=rank_fallback_colors[i],
+                            )
 
                     name_x = col_positions[1]
                     if is_unbound_official:
                         badge_text = "未绑定QQ"
-                        badge_text_width = pilmoji.getsize(
-                            badge_text,
-                            font=self.id_font,
-                        )[0]
+                        badge_text_width = self._measure_text_pillow(badge_text, id_font)[0]
                         badge_width = badge_text_width + 16
                         badge_height = 26
                         badge_y = current_y + 3
-                        draw = ImageDraw.Draw(img)
                         draw.rounded_rectangle(
                             [
                                 name_x,
@@ -918,70 +1403,89 @@ class ImageGenerator:
                             radius=8,
                             fill=(115, 125, 150, 230),
                         )
-                        pilmoji.text(
+                        self._draw_text_safe(
+                            draw,
+                            pilmoji,
                             (name_x + 8, badge_y + 4),
                             badge_text,
-                            font=self.id_font,
+                            font=id_font,
                             fill=(255, 255, 255, 255),
                         )
                         name_x += badge_width + 10
 
-                    max_name_width = col_positions[2] - name_x - 20
-                    if self.body_font.getbbox(display_name)[2] > max_name_width:
-                        while self.body_font.getbbox(display_name + "...")[2] > max_name_width and len(display_name) > 0:
+                    max_name_width = max(40, col_positions[2] - name_x - 20)
+                    if self._measure_text_pillow(display_name, body_font)[0] > max_name_width:
+                        while (
+                            display_name
+                            and self._measure_text_pillow(display_name + "...", body_font)[0] > max_name_width
+                        ):
                             display_name = display_name[:-1]
                         display_name += "..."
 
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (name_x, current_y),
                         display_name,
-                        font=self.body_font,
+                        font=body_font,
                         fill=font_color,
                     )
                     id_text = f"{user_name} ID: {user_id}"
                     max_id_width = col_positions[2] - col_positions[1] - 20
-                    if self.id_font.getbbox(id_text)[2] > max_id_width:
-                        while self.id_font.getbbox(id_text + "...")[2] > max_id_width and len(id_text) > 0:
+                    if self._measure_text_pillow(id_text, id_font)[0] > max_id_width:
+                        while (
+                            id_text
+                            and self._measure_text_pillow(id_text + "...", id_font)[0] > max_id_width
+                        ):
                             id_text = id_text[:-1]
                         id_text += "..."
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (col_positions[1], current_y + 32),
                         id_text,
-                        font=self.id_font,
+                        font=id_font,
                         fill=header_color,
                     )
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (col_positions[2], current_y),
                         score,
-                        font=self.body_font,
+                        font=body_font,
                         fill=score_color,
                     )
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (col_positions[3], current_y),
                         accuracy,
-                        font=self.body_font,
+                        font=body_font,
                         fill=accuracy_color,
                     )
-                    pilmoji.text(
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji,
                         (col_positions[4], current_y),
                         attempts,
-                        font=self.body_font,
+                        font=body_font,
                         fill=font_color,
                     )
 
                     separator_y = current_y + 60
                     if i < len(rows) - 1:
-                        draw = ImageDraw.Draw(img)
                         draw.line([(30, separator_y), (width - 30, separator_y)], fill=(200, 200, 210, 128), width=1)
 
                     current_y += 70
 
                 footer_text = f"Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
                 footer_y = height - 25
-                pilmoji.text(
+                self._draw_text_safe(
+                    draw,
+                    pilmoji,
                     (center_x, footer_y),
                     footer_text,
-                    font=self.id_font,
+                    font=id_font,
                     fill=header_color,
                     anchor="ms",
                 )
@@ -994,6 +1498,10 @@ class ImageGenerator:
         except Exception as e:
             logger.error(f"渲染排行榜图片失败: {e}", exc_info=True)
             return None
+        finally:
+            for im in (img_rgb, img_rgba, white_overlay, img):
+                if im is not None:
+                    im.close()
 
     def _draw_rounded_rect(self, draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, radius: int, fill: tuple, outline: tuple):
         """绘制圆角矩形"""
@@ -1047,14 +1555,17 @@ class JacketDatabaseManager:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA mmap_size=0")
+        conn.execute("PRAGMA temp_store=FILE")
         conn.execute("PRAGMA cache_size=-2048")
+        conn.execute("PRAGMA journal_size_limit=67108864")
         return conn
 
     def _init_db(self):
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS jacket_user_stats (
@@ -1132,11 +1643,34 @@ class JacketDatabaseManager:
             ).fetchall()
             for (user_id,) in legacy_rows:
                 if OFFICIAL_QID_PATTERN.fullmatch(str(user_id)):
-                    cursor.execute(
-                        "UPDATE jacket_user_stats SET platform_name = ? "
-                        "WHERE user_id = ?",
-                        (OFFICIAL_PLATFORM_NAME, user_id),
-                    )
+                    exists_official = cursor.execute(
+                        "SELECT 1 FROM jacket_user_stats "
+                        "WHERE user_id = ? AND platform_name = ?",
+                        (user_id, OFFICIAL_PLATFORM_NAME),
+                    ).fetchone()
+                    if not exists_official:
+                        cursor.execute(
+                            "UPDATE jacket_user_stats SET platform_name = ? "
+                            "WHERE user_id = ? AND platform_name = ?",
+                            (OFFICIAL_PLATFORM_NAME, user_id, DEFAULT_PLATFORM_NAME),
+                        )
+
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_score "
+                "ON jacket_user_stats (score DESC)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jacket_user_stats_score "
+                "ON jacket_user_stats (score DESC)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jacket_account_bindings_qq "
+                "ON jacket_account_bindings (official_platform, qq_user_id)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jacket_account_bindings_qq_user "
+                "ON jacket_account_bindings (qq_user_id)"
+            )
             conn.commit()
         finally:
             conn.close()
@@ -1165,37 +1699,53 @@ class JacketDatabaseManager:
         conn = self._connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM jacket_user_stats WHERE score > ?", (score,))
+            cursor.execute(
+                "SELECT COUNT(*) FROM jacket_user_stats AS s "
+                "LEFT JOIN jacket_account_bindings AS b "
+                "ON b.official_platform = s.platform_name "
+                "AND b.official_user_id = s.user_id "
+                "WHERE (b.official_user_id IS NULL OR s.platform_name != ?) "
+                "AND s.score > ?",
+                (OFFICIAL_PLATFORM_NAME, score),
+            )
             return cursor.fetchone()[0] + 1
         finally:
             conn.close()
 
     def resolve_user_id(self, platform_name: str, user_id: str) -> str:
         platform = self._normalize_platform_name(platform_name)
+        raw_id = str(user_id).strip()
         if platform != OFFICIAL_PLATFORM_NAME:
-            return str(user_id)
+            return raw_id
 
         conn = self._connect()
         try:
             row = conn.execute(
                 "SELECT qq_user_id FROM jacket_account_bindings "
                 "WHERE official_platform = ? AND official_user_id = ?",
-                (platform, str(user_id)),
+                (platform, raw_id),
             ).fetchone()
-            return str(row[0]) if row else str(user_id)
+            if not row:
+                row = conn.execute(
+                    "SELECT qq_user_id FROM jacket_account_bindings "
+                    "WHERE official_platform = ? AND UPPER(official_user_id) = UPPER(?)",
+                    (platform, raw_id),
+                ).fetchone()
+            return str(row[0]) if row else raw_id
         finally:
             conn.close()
 
     def is_official_account_bound(self, platform_name: str, user_id: str) -> bool:
         platform = self._normalize_platform_name(platform_name)
+        raw_id = str(user_id).strip()
         if platform != OFFICIAL_PLATFORM_NAME:
             return False
         conn = self._connect()
         try:
             return conn.execute(
                 "SELECT 1 FROM jacket_account_bindings "
-                "WHERE official_platform = ? AND official_user_id = ?",
-                (platform, str(user_id)),
+                "WHERE official_platform = ? AND (official_user_id = ? OR UPPER(official_user_id) = UPPER(?))",
+                (platform, raw_id, raw_id),
             ).fetchone() is not None
         finally:
             conn.close()
@@ -1233,7 +1783,7 @@ class JacketDatabaseManager:
                        user_name = excluded.user_name,
                        daily_plays = CASE
                            WHEN jacket_user_stats.last_play_date = excluded.last_play_date
-                           THEN jacket_user_stats.daily_plays + 1
+                           THEN COALESCE(jacket_user_stats.daily_plays, 0) + 1
                            ELSE 1
                        END,
                        last_play_date = excluded.last_play_date
@@ -1258,8 +1808,6 @@ class JacketDatabaseManager:
         conn = self._connect()
         try:
             cursor = conn.cursor()
-            # 单条 UPSERT：旧实现先 SELECT 再 INSERT，并发开局/答题会撞主键，
-            # 且首次 INSERT 把 daily_plays 写成 1（与 set_custom_name 的 0 不一致）。
             cursor.execute(
                 """INSERT INTO jacket_user_stats
                    (user_id, user_name, platform_name, score, attempts,
@@ -1267,9 +1815,9 @@ class JacketDatabaseManager:
                    VALUES (?, ?, ?, ?, 1, ?, ?, 0)
                    ON CONFLICT(user_id, platform_name) DO UPDATE SET
                        user_name = excluded.user_name,
-                       score = jacket_user_stats.score + excluded.score,
-                       attempts = jacket_user_stats.attempts + 1,
-                       correct_attempts = jacket_user_stats.correct_attempts
+                       score = COALESCE(jacket_user_stats.score, 0) + excluded.score,
+                       attempts = COALESCE(jacket_user_stats.attempts, 0) + 1,
+                       correct_attempts = COALESCE(jacket_user_stats.correct_attempts, 0)
                            + excluded.correct_attempts
                 """,
                 (str(user_id), user_name, platform, score, correct_increment, today),
@@ -1298,7 +1846,7 @@ class JacketDatabaseManager:
             )
             user_data = cursor.fetchone()
             if user_data and user_data[1] == today:
-                return user_data[0] < daily_limit
+                return int(user_data[0] or 0) < daily_limit
             return True
         finally:
             conn.close()
@@ -1319,7 +1867,7 @@ class JacketDatabaseManager:
             platform != OFFICIAL_PLATFORM_NAME
             or not source_id
             or not re.fullmatch(r"\d{5,12}", target_id)
-            or source_id == target_id
+            or source_id.casefold() == target_id.casefold()
         ):
             return False
 
@@ -1330,8 +1878,8 @@ class JacketDatabaseManager:
 
             already_bound = cursor.execute(
                 "SELECT 1 FROM jacket_account_bindings "
-                "WHERE official_platform = ? AND official_user_id = ?",
-                (platform, source_id),
+                "WHERE official_platform = ? AND (official_user_id = ? OR UPPER(official_user_id) = UPPER(?))",
+                (platform, source_id, source_id),
             ).fetchone()
             if already_bound:
                 conn.rollback()
@@ -1347,11 +1895,11 @@ class JacketDatabaseManager:
                 return False
 
             source_row = cursor.execute(
-                "SELECT user_name, custom_name, score, attempts, correct_attempts, "
+                "SELECT user_id, user_name, custom_name, score, attempts, correct_attempts, "
                 "last_play_date, daily_plays "
                 "FROM jacket_user_stats "
-                "WHERE user_id = ? AND platform_name = ?",
-                (source_id, platform),
+                "WHERE (user_id = ? OR UPPER(user_id) = UPPER(?)) AND platform_name = ?",
+                (source_id, source_id, platform),
             ).fetchone()
             target_row = cursor.execute(
                 "SELECT user_name, custom_name, score, attempts, correct_attempts, "
@@ -1361,8 +1909,9 @@ class JacketDatabaseManager:
                 (target_id, DEFAULT_PLATFORM_NAME),
             ).fetchone()
 
+            matched_source_id = source_row[0] if source_row else source_id
             if source_row and target_row:
-                source_name, source_custom, source_score, source_attempts, source_correct, source_date, source_daily = source_row
+                _, source_name, source_custom, source_score, source_attempts, source_correct, source_date, source_daily = source_row
                 target_name, target_custom, target_score, target_attempts, target_correct, target_date, target_daily = target_row
 
                 source_date = source_date or ""
@@ -1395,7 +1944,7 @@ class JacketDatabaseManager:
                     ),
                 )
             elif source_row:
-                source_name, source_custom, source_score, source_attempts, source_correct, source_date, source_daily = source_row
+                _, source_name, source_custom, source_score, source_attempts, source_correct, source_date, source_daily = source_row
                 cursor.execute(
                     "INSERT INTO jacket_user_stats "
                     "(user_id, user_name, custom_name, platform_name, score, attempts, "
@@ -1428,7 +1977,7 @@ class JacketDatabaseManager:
             cursor.execute(
                 "DELETE FROM jacket_user_stats "
                 "WHERE user_id = ? AND platform_name = ?",
-                (source_id, platform),
+                (matched_source_id, platform),
             )
             conn.commit()
             return True
@@ -1454,18 +2003,18 @@ class JacketDatabaseManager:
         try:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            exists = cursor.execute(
-                "SELECT 1 FROM jacket_account_bindings "
-                "WHERE official_platform = ? AND official_user_id = ?",
-                (platform, source_id),
+            row = cursor.execute(
+                "SELECT official_user_id FROM jacket_account_bindings "
+                "WHERE official_platform = ? AND (official_user_id = ? OR UPPER(official_user_id) = UPPER(?))",
+                (platform, source_id, source_id),
             ).fetchone()
-            if not exists:
+            if not row:
                 conn.rollback()
                 return False
             cursor.execute(
                 "DELETE FROM jacket_account_bindings "
                 "WHERE official_platform = ? AND official_user_id = ?",
-                (platform, source_id),
+                (platform, row[0]),
             )
             conn.commit()
             return True
@@ -1489,13 +2038,13 @@ class JacketDatabaseManager:
         try:
             cursor = conn.cursor()
             if custom_name:
-                # 单条 UPSERT：避免「先 SELECT 再 INSERT」在多平台并发时撞主键
                 cursor.execute(
                     """INSERT INTO jacket_user_stats
                        (user_id, user_name, custom_name, platform_name, score,
                         attempts, correct_attempts, last_play_date, daily_plays)
                        VALUES (?, ?, ?, ?, 0, 0, 0, ?, 0)
                        ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                           user_name = excluded.user_name,
                            custom_name = excluded.custom_name
                     """,
                     (str(user_id), user_name, custom_name, platform, today),
@@ -1590,15 +2139,16 @@ class JacketEffectProcessor:
         logger.debug(f"加载效果配置: {effects_config}")
 
         for effect_name, effect_config in effects_config.items():
-            if effect_name in self.EFFECTS:
+            if effect_name in self.EFFECTS and isinstance(effect_config, dict):
                 if "enabled" in effect_config:
                     self.EFFECTS[effect_name]["enabled"] = bool(effect_config["enabled"])
                     logger.debug(f"设置 {effect_name} 启用状态: {effect_config['enabled']}")
                 if "difficulty" in effect_config:
                     val = effect_config["difficulty"]
-                    if isinstance(val, (int, float)) and 1 <= val <= 10:
-                        self.EFFECTS[effect_name]["difficulty"] = int(val)
-                        logger.debug(f"设置 {effect_name} 分数: {val}")
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        clamped = max(0, min(int(val), 10))
+                        self.EFFECTS[effect_name]["difficulty"] = clamped
+                        logger.debug(f"设置 {effect_name} 分数: {clamped}")
                 if "blur_radius" in effect_config:
                     val = effect_config["blur_radius"]
                     if isinstance(val, (int, float)) and 1 <= val <= 100:
@@ -1623,49 +2173,45 @@ class JacketEffectProcessor:
 
     def apply_blur(self, img: Image.Image, radius: int) -> Image.Image:
         """应用模糊效果"""
-        return img.filter(ImageFilter.GaussianBlur(radius=radius))
+        safe_radius = max(1, min(int(radius), 200))
+        return img.filter(ImageFilter.GaussianBlur(radius=safe_radius))
 
     def apply_shuffle_blocks(self, img: Image.Image, block_size: int = 50) -> Image.Image:
         """应用分块打乱效果，确保无空白块"""
         try:
             w, h = img.size
+            safe_block = max(5, min(int(block_size), max(5, min(w, h))))
             result = Image.new(img.mode, (w, h))
 
-            # 创建网格位置列表
             positions = []
-            for y in range(0, h, block_size):
-                for x in range(0, w, block_size):
+            for y in range(0, h, safe_block):
+                for x in range(0, w, safe_block):
                     positions.append((x, y))
 
-            # 打乱位置顺序
             shuffled_positions = positions.copy()
             random.shuffle(shuffled_positions)
 
-            # 为每个原始位置分配一个新的打乱位置
             for idx, (orig_x, orig_y) in enumerate(positions):
-                # 计算当前区块的实际大小
-                current_w = min(block_size, w - orig_x)
-                current_h = min(block_size, h - orig_y)
+                current_w = min(safe_block, w - orig_x)
+                current_h = min(safe_block, h - orig_y)
 
-                # 从原始位置切割区块
                 block = img.crop((orig_x, orig_y, orig_x + current_w, orig_y + current_h))
+                try:
+                    new_x, new_y = shuffled_positions[idx]
+                    new_w = min(safe_block, w - new_x)
+                    new_h = min(safe_block, h - new_y)
 
-                # 获取打乱后的新位置
-                new_x, new_y = shuffled_positions[idx]
+                    if current_w != new_w or current_h != new_h:
+                        try:
+                            resized = block.resize((new_w, new_h), LANCZOS)
+                        except Exception:
+                            resized = block.resize((new_w, new_h))
+                        block.close()
+                        block = resized
 
-                # 确保新位置也有对应的区块大小
-                new_w = min(block_size, w - new_x)
-                new_h = min(block_size, h - new_y)
-
-                # 如果大小不一致，需要调整区块大小
-                if current_w != new_w or current_h != new_h:
-                    try:
-                        block = block.resize((new_w, new_h), LANCZOS)
-                    except Exception:
-                        block = block.resize((new_w, new_h))
-
-                # 将区块粘贴到新位置
-                result.paste(block, (new_x, new_y))
+                    result.paste(block, (new_x, new_y))
+                finally:
+                    block.close()
 
             return result
         except Exception as e:
@@ -1676,19 +2222,16 @@ class JacketEffectProcessor:
         """应用随机裁切效果，只显示图片的一小部分"""
         try:
             w, h = img.size
-            # 计算显示区域的大小
-            crop_w = int(w * crop_ratio)
-            crop_h = int(h * crop_ratio)
-            
-            # 随机选择显示区域的位置
+            safe_ratio = max(0.1, min(float(crop_ratio), 1.0))
+            crop_w = max(1, min(w, int(w * safe_ratio)))
+            crop_h = max(1, min(h, int(h * safe_ratio)))
+
             max_x = w - crop_w
             max_y = h - crop_h
             x = random.randint(0, max(0, max_x))
             y = random.randint(0, max(0, max_y))
-            
-            # 裁切图片
-            cropped = img.crop((x, y, x + crop_w, y + crop_h))
-            return cropped
+
+            return img.crop((x, y, x + crop_w, y + crop_h))
         except Exception as e:
             logger.error(f"随机裁切处理失败: {e}", exc_info=True)
             return img
@@ -1732,35 +2275,72 @@ class JacketEffectProcessor:
 
 
 class NonAnswerSkipFilter(SessionFilter):
-    """让明显不是答案的消息绕开对局 waiter。
+    """命名空间化猜曲绘对局 waiter，放行无关指令、超长文本与官机群聊非 @ 消息。"""
 
-    AstrBot 4.30 的 SessionFilter 只能决定「会话键」：命中 waiter 的事件一定会被
-    stop_event 吞掉，与 handler 里的判断无关。所以这里给不可能命中的消息换一个
-    独立会话键（会话键 + 发送者），让它们继续走正常处理（别的插件指令、LLM 等）。
-
-    首次调用是 session_waiter 注册自己，必须返回真实会话键。
-    """
-
-    CONTROL_WORDS = {"退出", "退出本局", "退出自动模式"}
+    PREFIX = "guess_jacket"
+    CONTROL_WORDS = {"退出", "退出本局", "仅退出本局", "退出自动模式"}
     MAX_ANSWER_LEN = 60
 
     def __init__(self) -> None:
-        self._registered = False
+        self._target_session: Optional[str] = None
 
     def filter(self, event: AstrMessageEvent) -> str:
         base = event.unified_msg_origin
-        if not self._registered:
-            self._registered = True
-            return base
+        ns_key = f"{self.PREFIX}:{base}"
+        if self._target_session is None:
+            self._target_session = base
+            return ns_key
+        if base != self._target_session:
+            return f"{self.PREFIX}:skip:{id(event)}"
+
+        if (
+            GuessJacketPlugin._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+            and event.get_group_id()
+            and not _is_at_bot_event(event)
+        ):
+            return f"{self.PREFIX}:skip:{id(event)}"
 
         text = (event.message_str or "").strip()
         stripped = text[1:].strip() if text.startswith("/") else text
         if stripped in self.CONTROL_WORDS:
-            return base
-        # "/" 开头的是别的插件的指令（游戏控制词已排除）；超长文本不可能是歌名
+            return ns_key
+        if _is_unrelated_command_event(event, text):
+            return f"{self.PREFIX}:skip:{id(event)}"
         if len(stripped) > self.MAX_ANSWER_LEN:
-            return f"{base}|skip|{event.get_sender_id()}"
-        return base
+            return f"{self.PREFIX}:skip:{id(event)}"
+        return ns_key
+
+
+class AutoModeGapFilter(SessionFilter):
+    """自动猜曲绘 3 秒间隙等待器：仅捕获退出控制词，放行其他消息与指令。"""
+
+    PREFIX = "guess_jacket_gap"
+    AUTO_QUIT_WORDS = {"退出", "退出自动模式"}
+
+    def __init__(self) -> None:
+        self._target_session: Optional[str] = None
+
+    def filter(self, event: AstrMessageEvent) -> str:
+        base = event.unified_msg_origin
+        ns_key = f"{self.PREFIX}:{base}"
+        if self._target_session is None:
+            self._target_session = base
+            return ns_key
+        if base != self._target_session:
+            return f"{self.PREFIX}:skip:{id(event)}"
+
+        if (
+            GuessJacketPlugin._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+            and event.get_group_id()
+            and not _is_at_bot_event(event)
+        ):
+            return f"{self.PREFIX}:skip:{id(event)}"
+
+        text = (event.message_str or "").strip()
+        stripped = text[1:].strip() if text.startswith("/") else text
+        if stripped in self.AUTO_QUIT_WORDS:
+            return ns_key
+        return f"{self.PREFIX}:skip:{id(event)}"
 
 
 @register(PLUGIN_NAME, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION, PLUGIN_VERSION, PLUGIN_REPO_URL)
@@ -1869,12 +2449,20 @@ class GuessJacketPlugin(Star):
 
     def _save_server_prefs(self):
         try:
-            self.server_prefs_path.write_text(
+            _atomic_write_text(
+                self.server_prefs_path,
                 json.dumps(self.server_prefs, ensure_ascii=False, indent=1),
-                encoding="utf-8",
             )
         except Exception as e:
             logger.warning(f"保存题库服务器偏好失败: {e}")
+
+    async def _save_server_prefs_async(self):
+        snapshot = dict(self.server_prefs)
+        await asyncio.to_thread(
+            _atomic_write_text,
+            self.server_prefs_path,
+            json.dumps(snapshot, ensure_ascii=False, indent=1),
+        )
 
     def _server_for_session(self, session_id: str) -> str:
         saved = self.server_prefs.get(session_id)
@@ -1902,8 +2490,10 @@ class GuessJacketPlugin(Star):
         except Exception as e:
             logger.error(f"应用 master 题库数据失败: {e}", exc_info=True)
 
-    def _get_songs_for_session(self, session_id: str) -> list[SongInfo]:
-        """获取会话当前服务器的曲池；master 题库未就绪时回退内置曲池。"""
+    def _get_songs_and_server_for_session(
+        self, session_id: str
+    ) -> tuple[list[SongInfo], str]:
+        """获取会话当前服务器的曲池与实际生效服务器；SC 未就绪回退内置日服曲池时同步对齐到 JP。"""
         server = self._server_for_session(session_id)
         master_songs = self.master_data.get_songs(server)
         if master_songs:
@@ -1914,19 +2504,22 @@ class GuessJacketPlugin(Star):
                     cn_title=s.get("cn") or None,
                 )
                 for s in master_songs
-            ]
-        return self.songs
+            ], server
+        if server != SERVER_JP:
+            logger.warning(
+                f"[PJSK猜曲绘] {SERVER_LABELS[server]}题库未就绪，本局临时回退日服内置曲池"
+            )
+        return self.songs, SERVER_JP
+
+    def _get_songs_for_session(self, session_id: str) -> list[SongInfo]:
+        """兼容接口：返回会话当前可用曲池。"""
+        songs, _ = self._get_songs_and_server_for_session(session_id)
+        return songs
 
     # --- 官机 markdown 机制（与 PJSK Wordle 一致） ---
 
     def _build_connect_link(self, command: str, self_id: str, show: str | None = None) -> str:
-        """按配置模板生成 markdown 格式的指令连接。
-
-        默认使用 QQ 官方机器人 markdown 消息的参数指令标签
-        <qqbot-cmd-input>：点击后在聊天框填入指令，QQ 客户端发送时会自动 @ 官方机器人。
-        show 为展示名（默认与指令一致，如"点击回答"/"仅退出本局"）。
-        可通过 connect_link_template 配置项适配环境，模板显式置空则退回纯文本。
-        """
+        """按配置模板生成 markdown 格式的指令连接。"""
         template = self.config.get("connect_link_template")
         if template is None or any(marker in str(template) for marker in _LEGACY_TEMPLATE_MARKERS):
             template = DEFAULT_CONNECT_TEMPLATE
@@ -1935,15 +2528,20 @@ class GuessJacketPlugin(Star):
             return f"（连接：@{self_id} {command}）"
         display = show or command
         at_text = f"@{self_id} {command}"
-        return template.format(
-            name=command,
-            command=command,
-            self_id=self_id,
-            at_text=at_text,
-            encoded_command=quote(command, safe=""),
-            encoded_name=quote(display, safe=""),
-            encoded_at_text=quote(at_text, safe=""),
-        )
+        format_kwargs = {
+            "name": display,
+            "command": command,
+            "self_id": self_id,
+            "at_text": at_text,
+            "encoded_command": quote(command, safe=""),
+            "encoded_name": quote(display, safe=""),
+            "encoded_at_text": quote(at_text, safe=""),
+        }
+        try:
+            return template.format(**format_kwargs)
+        except (KeyError, ValueError, IndexError) as exc:
+            logger.warning(f"[猜曲绘] connect_link_template 渲染失败，回退默认模板: {exc}")
+            return DEFAULT_CONNECT_TEMPLATE.format(**format_kwargs)
 
     def _get_official_connect_id(self, event: AstrMessageEvent) -> str:
         """返回官机连接模板的兼容 ID；默认 qqbot-cmd-input 不依赖该值。"""
@@ -1996,24 +2594,20 @@ class GuessJacketPlugin(Star):
         return lines
 
     def _is_at_bot(self, event: AstrMessageEvent) -> bool:
-        """判断消息是否 @ 了本机器人（私聊/C2C 天然面向机器人，直接放行）。
-
-        群聊一律要求消息链中存在指向机器人的 At 组件——QQ 官方机器人
-        同样可能收到未 @ 的群消息，不能因为是官方平台就无条件放行。
-        """
-        if not event.get_group_id():
-            return True
-        self_id = str(getattr(event.message_obj, "self_id", "") or "").strip()
-        for comp in getattr(event.message_obj, "message", None) or []:
-            if isinstance(comp, Comp.At):
-                comp_qq = str(getattr(comp, "qq", ""))
-                # self_id 缺失时放宽为"消息中存在任意 At"（个别适配器不回填 self_id）
-                if not self_id or comp_qq == self_id:
-                    return True
-        return False
+        """判断消息是否 @ 了本机器人（私聊/C2C 天然面向机器人，直接放行）。"""
+        return _is_at_bot_event(event)
 
     async def _switch_server(self, event: AstrMessageEvent, server: str):
         """切换当前会话的题库服务器。"""
+        if not self._is_group_allowed(event):
+            reject_msg = self._get_whitelist_reject_message()
+            if reject_msg:
+                await event.send(event.plain_result(reject_msg))
+            return
+        user_id, _ = await self._get_account_identity_async(event)
+        if self._is_event_user_blacklisted(event, user_id):
+            await event.send(event.plain_result("抱歉，你已被禁止使用此功能 😔"))
+            return
         session_id = event.unified_msg_origin
         if session_id in self.active_sessions:
             await event.send(event.plain_result("本局游戏还在进行中，结束后再切换题库服务器吧。"))
@@ -2023,12 +2617,18 @@ class GuessJacketPlugin(Star):
             await event.send(event.plain_result(f"当前题库已经是{SERVER_LABELS[server]}题库了。"))
             return
         self.server_prefs[session_id] = server
-        self._save_server_prefs()
+        try:
+            await self._save_server_prefs_async()
+        except Exception as e:
+            logger.warning(f"保存题库服务器偏好失败: {e}")
         count = self.master_data.get_song_count(server)
         version = self.master_data.get_version(server)
+        notice = ""
+        if count <= 0:
+            notice = "题库尚未就绪，下一局会先回退日服内置曲池。"
         await event.send(
             event.plain_result(
-                f"已切换为{SERVER_BADGES[server]}（共 {count} 首，版本 {version}），下一局生效。"
+                f"已切换为{SERVER_BADGES[server]}（共 {count} 首，版本 {version}），下一局生效。{notice}"
             )
         )
 
@@ -2059,17 +2659,28 @@ class GuessJacketPlugin(Star):
         now = time.time()
         try:
             for file_path in self.output_dir.iterdir():
-                if file_path.is_file() and (now - file_path.stat().st_mtime) > Config.MAX_AGE_SECONDS:
-                    file_path.unlink()
+                if file_path.is_file():
+                    try:
+                        if (now - file_path.stat().st_mtime) > Config.MAX_AGE_SECONDS:
+                            file_path.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        continue
         except Exception as e:
             logger.error(f"Cleanup error: {e}")
 
     async def _periodic_cleanup(self):
         """定期清理任务"""
-        while True:
+        while not self._stopping:
             await asyncio.sleep(Config.CLEANUP_INTERVAL)
-            self._cleanup_output_dir()
-            self._cleanup_old_sessions()
+            if self._stopping:
+                break
+            try:
+                await asyncio.to_thread(self._cleanup_output_dir)
+                self._cleanup_old_sessions()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Periodic cleanup error: {e}")
 
     def _cleanup_old_sessions(self):
         """清理过期的会话数据，防止内存泄漏"""
@@ -2077,20 +2688,22 @@ class GuessJacketPlugin(Star):
         max_age = 3600
 
         expired_sessions = [
-            sid for sid, last_time in self.last_game_end_time.items()
+            sid for sid, last_time in list(self.last_game_end_time.items())
             if now - last_time > max_age
         ]
         for sid in expired_sessions:
             self.last_game_end_time.pop(sid, None)
-            if sid not in self.active_sessions:
-                self.session_locks.pop(sid, None)
+            if sid not in self.active_sessions and sid not in self.auto_sessions:
+                lock = self.session_locks.get(sid)
+                if lock is not None and not lock.locked():
+                    self.session_locks.pop(sid, None)
 
         if expired_sessions:
             logger.info(f"Cleaned up {len(expired_sessions)} expired session data")
 
     def _is_group_allowed(self, event: AstrMessageEvent) -> bool:
         """检查群组是否在白名单中"""
-        whitelist = {str(x) for x in self.config.get("group_whitelist", [])}
+        whitelist = {str(x).strip() for x in self.config.get("group_whitelist", []) if str(x).strip()}
         if not whitelist:
             return True
         group_id = event.get_group_id()
@@ -2104,8 +2717,13 @@ class GuessJacketPlugin(Star):
         return None
 
     def _is_user_blacklisted(self, user_id: str) -> bool:
-        """检查用户是否在黑名单中"""
-        return str(user_id) in {str(x) for x in self.config.get("blacklist", [])}
+        """检查用户是否在黑名单中（大小写不敏感）"""
+        blacklist = {
+            str(x).strip().casefold()
+            for x in self.config.get("blacklist", [])
+            if str(x).strip()
+        }
+        return str(user_id).strip().casefold() in blacklist
 
     @staticmethod
     def _get_event_platform_name(event: AstrMessageEvent) -> str:
@@ -2135,21 +2753,16 @@ class GuessJacketPlugin(Star):
         return ""
 
     def _is_bound_qq_sender(self, event: AstrMessageEvent, user_id: str) -> bool:
-        """判断官机事件是否已被中央绑定插件替换为绑定 QQ。"""
-        getter = getattr(event, "get_extra", None)
-        if callable(getter):
-            try:
-                openid = str(getter("mzkbot_openid") or "").strip()
-            except Exception:
-                openid = ""
-            if openid:
-                return openid != user_id
+        """判断官机事件是否已被中央绑定插件替换为绑定 QQ（openid 大小写不敏感）。"""
+        openid = self._get_event_openid(event)
+        if openid:
+            return openid.casefold() != str(user_id).strip().casefold()
         return self.db.count_qq_bindings(user_id) > 0
 
     def _get_account_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
         """返回用于积分和次数统计的规范化账号 ID 与平台。"""
         platform_name = self._get_event_platform_name(event)
-        raw_user_id = str(event.get_sender_id())
+        raw_user_id = str(event.get_sender_id()).strip()
         if platform_name == OFFICIAL_PLATFORM_NAME and self._is_bound_qq_sender(
             event, raw_user_id
         ):
@@ -2164,19 +2777,27 @@ class GuessJacketPlugin(Star):
             return str(resolved_user_id), DEFAULT_PLATFORM_NAME
         return raw_user_id, platform_name
 
+    async def _get_account_identity_async(self, event: AstrMessageEvent) -> tuple[str, str]:
+        return await asyncio.to_thread(self._get_account_identity, event)
+
     def _is_event_user_blacklisted(
         self,
         event: AstrMessageEvent,
         canonical_user_id: Optional[str] = None,
     ) -> bool:
-        # per_user_replace 后 sender 是绑定 QQ，黑名单里写 openid 时必须一起查。
-        candidates = {str(event.get_sender_id())}
+        # per_user_replace 后 sender 是绑定 QQ，黑名单里写 openid 时必须一起查（大小写归一化）。
+        candidates = {str(event.get_sender_id()).strip()}
         if canonical_user_id is not None:
-            candidates.add(str(canonical_user_id))
+            candidates.add(str(canonical_user_id).strip())
         openid = self._get_event_openid(event)
         if openid:
             candidates.add(openid)
-        return any(self._is_user_blacklisted(uid) for uid in candidates)
+        blacklist = {
+            str(x).strip().casefold()
+            for x in self.config.get("blacklist", [])
+            if str(x).strip()
+        }
+        return any(uid.casefold() in blacklist for uid in candidates if uid)
 
     def _get_display_name(self, user_id: str, original_name: Optional[str] = None) -> str:
         """获取用户显示名称，黑名单用户显示统一标识"""
@@ -2185,16 +2806,20 @@ class GuessJacketPlugin(Star):
         return original_name if original_name else "未知用户"
 
     def _is_super_user(self, user_id: str) -> bool:
-        """检查是否为超级用户"""
-        super_users = {str(x) for x in self.config.get("super_users", [])}
-        return bool(super_users) and str(user_id) in super_users
+        """检查是否为超级用户（大小写不敏感）"""
+        super_users = {
+            str(x).strip().casefold()
+            for x in self.config.get("super_users", [])
+            if str(x).strip()
+        }
+        return bool(super_users) and str(user_id).strip().casefold() in super_users
 
     def _is_event_super_user(self, event: AstrMessageEvent) -> bool:
-        candidates = {str(event.get_sender_id())}
+        candidates = {str(event.get_sender_id()).strip()}
         openid = self._get_event_openid(event)
         if openid:
             candidates.add(openid)
-        return any(self._is_super_user(uid) for uid in candidates)
+        return any(self._is_super_user(uid) for uid in candidates if uid)
 
     def get_random_song(self) -> Optional[SongInfo]:
         """获取随机歌曲"""
@@ -2217,8 +2842,7 @@ class GuessJacketPlugin(Star):
 
             correct_song = random.choice(candidates)
             attempted_ids.add(correct_song.music_id)
-            jacket_img = await asyncio.to_thread(
-                self.cloud_jacket_loader.load_jacket_image,
+            jacket_img = await self.cloud_jacket_loader.load_jacket_image_async(
                 correct_song.music_id,
                 server,
             )
@@ -2240,10 +2864,228 @@ class GuessJacketPlugin(Star):
         )
         return None
 
-    async def _guess_jacket_impl(self, event: AstrMessageEvent, auto_mode: bool):
+    async def _run_jacket_round_waiter(
+        self,
+        event: AstrMessageEvent,
+        session_id: str,
+        game_session: JacketGameSession,
+        timeout_seconds: int,
+        is_official_round: bool,
+        auto_mode: bool,
+        reward_valid_time: int,
+    ) -> dict[str, Any]:
+        """运行单局猜曲绘答题等待器，返回结算所需的状态字典（避免循环内闭包捕获警告）。"""
+        answered_correctly = False
+        winner_name = None
+        winner_id = None
+        winner_platform = None
+        winners_list: list[dict[str, Any]] = []
+        first_correct_time: Optional[float] = None
+        user_quit = False
+        quit_ended_round = False
+        any_genuine_attempt = False
+        failed_attempters: list[dict[str, Any]] = []
+        reward_task: Optional[asyncio.Task] = None
+        round_closed = False
+
+        @session_waiter(timeout=timeout_seconds)
+        async def jacket_waiter(controller: SessionController, answer_event: AstrMessageEvent):
+            nonlocal answered_correctly, winner_name, winner_id, winner_platform
+            nonlocal first_correct_time, user_quit
+            nonlocal any_genuine_attempt, quit_ended_round, reward_task, round_closed
+
+            if round_closed:
+                return
+
+            # 官方机器人平台：群聊仅处理 @机器人 的消息
+            if is_official_round and not self._is_at_bot(answer_event):
+                return
+
+            answer_text = (answer_event.message_str or "").strip()
+            if not answer_text:
+                return
+            if answer_text.startswith("/"):
+                answer_text = answer_text[1:].strip()
+
+            # 仅退出本局：已有玩家答对进入奖励窗口时忽略，防止抹掉获奖者
+            if answer_text in ["仅退出本局", "退出本局"] or (answer_text == "退出" and not auto_mode):
+                uid, _ = await self._get_account_identity_async(answer_event)
+                if round_closed or self._is_event_user_blacklisted(answer_event, uid):
+                    return
+                if answered_correctly:
+                    return
+                quit_ended_round = True
+                round_closed = True
+                controller.stop()
+                return
+
+            # 退出自动模式：仅在自动模式中生效，本局继续、自动模式停止
+            if answer_text in ["退出自动模式", "退出"]:
+                if not auto_mode:
+                    return
+                uid, _ = await self._get_account_identity_async(answer_event)
+                if self._is_event_user_blacklisted(answer_event, uid):
+                    return
+                if session_id not in self.auto_quit_flags:
+                    user_quit = True
+                    self.auto_quit_flags.add(session_id)
+                    self.auto_sessions.discard(session_id)
+                    await answer_event.send(
+                        answer_event.plain_result("已退出自动模式，本局结束后将停止猜曲绘模式。")
+                    )
+                return
+
+            is_correct, _ = self.data_manager.check_answer(
+                game_session.game_data.correct_song.music_id,
+                answer_text,
+            )
+
+            if is_correct:
+                answerer_id, answerer_platform = await self._get_account_identity_async(answer_event)
+                if round_closed or self._is_event_user_blacklisted(answer_event, answerer_id):
+                    return
+
+                current_time = time.time()
+
+                if not answered_correctly:
+                    answered_correctly = True
+                    winner_name = answer_event.get_sender_name()
+                    winner_id = answerer_id
+                    winner_platform = answerer_platform
+                    first_correct_time = current_time
+                    winners_list.append({
+                        'user_id': answerer_id,
+                        'platform_name': answerer_platform,
+                        'user_name': answer_event.get_sender_name(),
+                        'answer_time': current_time,
+                        'is_first': True,
+                    })
+
+                    if reward_valid_time > 0:
+                        logger.info(f"[猜曲绘] 第一个答对者: {winner_name}，启动{reward_valid_time}秒奖励有效时间")
+                        keep_fn = getattr(controller, "keep", None)
+                        if callable(keep_fn):
+                            try:
+                                keep_fn(timeout=reward_valid_time + 1, reset_timeout=True)
+                            except Exception:
+                                pass
+
+                        async def stop_after_delay():
+                            nonlocal round_closed
+                            await asyncio.sleep(reward_valid_time)
+                            round_closed = True
+                            try:
+                                controller.stop()
+                            except Exception:
+                                pass
+
+                        reward_task = self._track_task(asyncio.create_task(stop_after_delay()))
+                    else:
+                        round_closed = True
+                        controller.stop()
+                else:
+                    time_since_first_correct = current_time - (first_correct_time or current_time)
+                    if time_since_first_correct <= reward_valid_time and reward_valid_time > 0:
+                        if not any(
+                            w['user_id'] == answerer_id
+                            and w.get('platform_name') == answerer_platform
+                            for w in winners_list
+                        ):
+                            winners_list.append({
+                                'user_id': answerer_id,
+                                'platform_name': answerer_platform,
+                                'user_name': answer_event.get_sender_name(),
+                                'answer_time': current_time,
+                                'is_first': False,
+                            })
+                            logger.info(
+                                f"[猜曲绘] 奖励有效时间内额外答对: {answer_event.get_sender_name()} (+{time_since_first_correct:.2f}s)"
+                            )
+            else:
+                if self.data_manager.is_known_song_name(answer_text):
+                    answerer_id, answerer_platform = await self._get_account_identity_async(answer_event)
+                    if round_closed or self._is_event_user_blacklisted(answer_event, answerer_id):
+                        return
+                    any_genuine_attempt = True
+                    if not any(
+                        w['user_id'] == answerer_id and w['platform_name'] == answerer_platform
+                        for w in failed_attempters
+                    ):
+                        failed_attempters.append({
+                            'user_id': answerer_id,
+                            'platform_name': answerer_platform,
+                            'user_name': answer_event.get_sender_name(),
+                        })
+
+        try:
+            await jacket_waiter(event, session_filter=NonAnswerSkipFilter())
+        except TimeoutError:
+            game_session.game_ended_by_timeout = True
+        except Exception as e:
+            logger.error(f"[猜曲绘] 答题等待器异常结束: {e}", exc_info=True)
+            game_session.game_ended_by_timeout = True
+        finally:
+            round_closed = True
+            if reward_task is not None and not reward_task.done():
+                reward_task.cancel()
+                try:
+                    await reward_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+        return {
+            "answered_correctly": answered_correctly,
+            "winner_name": winner_name,
+            "winner_id": winner_id,
+            "winner_platform": winner_platform,
+            "winners_list": winners_list,
+            "user_quit": user_quit,
+            "quit_ended_round": quit_ended_round,
+            "any_genuine_attempt": any_genuine_attempt,
+            "failed_attempters": failed_attempters,
+        }
+
+    async def _run_auto_gap_waiter(self, event: AstrMessageEvent, session_id: str) -> bool:
+        """自动模式 3 秒间隙等待器：返回是否收到有效退出指令。"""
+        quit_in_gap = False
+
+        @session_waiter(timeout=3)
+        async def gap_waiter(controller: SessionController, gap_event: AstrMessageEvent):
+            nonlocal quit_in_gap
+            if self._get_event_platform_name(gap_event) == OFFICIAL_PLATFORM_NAME and not self._is_at_bot(gap_event):
+                return
+            gap_text = (gap_event.message_str or "").strip()
+            if gap_text.startswith("/"):
+                gap_text = gap_text[1:].strip()
+            if gap_text in ["退出自动模式", "退出"]:
+                uid, _ = await self._get_account_identity_async(gap_event)
+                if self._is_event_user_blacklisted(gap_event, uid):
+                    return
+                quit_in_gap = True
+                self.auto_quit_flags.add(session_id)
+                controller.stop()
+
+        try:
+            await gap_waiter(event, session_filter=AutoModeGapFilter())
+        except TimeoutError:
+            pass
+        except Exception as e:
+            logger.warning(f"[猜曲绘] 自动模式间隙等待器异常: {e}")
+
+        return quit_in_gap
+
+    async def _guess_jacket_impl(
+        self,
+        event: AstrMessageEvent,
+        auto_mode: bool,
+        user_identity: Optional[tuple[str, str]] = None,
+    ):
         """猜曲绘核心实现，支持自动模式循环"""
         session_id = event.unified_msg_origin
-        user_id, user_platform = self._get_account_identity(event)
+        if user_identity is not None:
+            user_id, user_platform = user_identity
+        else:
+            user_id, user_platform = await self._get_account_identity_async(event)
 
         if session_id not in self.session_locks:
             self.session_locks[session_id] = asyncio.Lock()
@@ -2275,15 +3117,17 @@ class GuessJacketPlugin(Star):
                 return
 
             self.active_sessions.add(session_id)
+            if auto_mode:
+                self.auto_sessions.add(session_id)
+                self.auto_quit_flags.discard(session_id)
 
         try:
+            if auto_mode:
+                yield event.plain_result("已开启自动猜曲绘模式！发送「退出自动模式」可随时停止~")
+
             consecutive_no_answer = 0
-            songs = self._get_songs_for_session(session_id)
-            round_server = self._server_for_session(session_id)
             while True:
                 if auto_mode:
-                    # 自动模式每轮都会 update_user_play +1，必须在开局前复查，
-                    # 否则 daily_play_limit 只挡住第一局。
                     can_continue = await asyncio.to_thread(
                         self.db.can_play_today,
                         user_id,
@@ -2297,6 +3141,7 @@ class GuessJacketPlugin(Star):
                         self.auto_quit_flags.add(session_id)
                         break
 
+                songs, round_server = self._get_songs_and_server_for_session(session_id)
                 if not songs:
                     yield event.plain_result("歌曲数据未加载，请稍后再试。")
                     return
@@ -2307,50 +3152,48 @@ class GuessJacketPlugin(Star):
                     return
 
                 correct_song, jacket_img = jacket_result
-
                 effect_name, effect_display, difficulty = self.effect_processor.random_effect()
 
+                original_path = self.output_dir / f"original_{time.time_ns()}.png"
+                processed_path = self.output_dir / f"jacket_{time.time_ns()}.png"
+                processed_img: Optional[Image.Image] = None
                 try:
                     processed_img, actual_difficulty = await asyncio.to_thread(
                         self.effect_processor.apply_effect, jacket_img, effect_name
                     )
-
-                    processed_path = self.output_dir / f"jacket_{time.time_ns()}.png"
-                    try:
-                        await asyncio.to_thread(processed_img.save, processed_path)
-                    finally:
-                        if processed_img is not jacket_img:
-                            processed_img.close()
-                        jacket_img.close()
+                    await asyncio.to_thread(processed_img.save, processed_path)
+                    await asyncio.to_thread(jacket_img.save, original_path)
 
                     game_data = JacketGameData(
                         correct_song=correct_song,
                         effect_name=effect_name,
                         effect_display_name=effect_display,
                         difficulty=actual_difficulty,
-                        score=actual_difficulty
+                        score=actual_difficulty,
                     )
-
                 except Exception as e:
                     logger.error(f"Failed to process jacket image: {e}")
                     yield event.plain_result("处理封面图片时出错，请稍后再试。")
                     return
-
-                await asyncio.to_thread(
-                    self.db.update_user_play,
-                    user_id,
-                    event.get_sender_name(),
-                    user_platform,
-                )
+                finally:
+                    if processed_img is not None and processed_img is not jacket_img:
+                        processed_img.close()
+                    jacket_img.close()
 
                 game_session = JacketGameSession(game_data=game_data)
                 self.game_sessions[session_id] = game_session
 
-                timeout_seconds = self.config.get("answer_timeout", Config.DEFAULT_TIMEOUT)
+                try:
+                    timeout_seconds = max(
+                        1,
+                        min(int(self.config.get("answer_timeout", Config.DEFAULT_TIMEOUT)), 3500),
+                    )
+                except (TypeError, ValueError):
+                    timeout_seconds = Config.DEFAULT_TIMEOUT
+
                 is_official_round = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
                 official_self_id = self._get_official_connect_id(event) if is_official_round else ""
                 if is_official_round:
-                    # 官方机器人：wordle 应答制
                     intro_text = (
                         f"请在{timeout_seconds}秒内@bot进行回答：\n"
                         f"效果: {effect_display}\n"
@@ -2358,13 +3201,12 @@ class GuessJacketPlugin(Star):
                     )
                 else:
                     intro_text = (
-                        f"请在{timeout_seconds}秒内@bot进行回答：\n"
+                        f"请在{timeout_seconds}秒内直接发送歌名进行回答(无需@机器人)：\n"
                         f"效果: {effect_display}\n"
                         f"得分: {actual_difficulty}分\n"
                     )
 
                 if is_official_round:
-                    # 官方机器人以 markdown 发送开局消息
                     if auto_mode:
                         intro_text += (
                             "\n"
@@ -2389,146 +3231,77 @@ class GuessJacketPlugin(Star):
                         yield event.plain_result("发送开局消息时出错，游戏中断。")
                         return
                 elif auto_mode:
-                    # 自动模式（非官机）：文字提示退出方式
                     intro_text += "\n发送「退出」可结束自动模式，发送「退出本局」可提前结束这一局。"
-                    yield event.chain_result([
-                        Comp.Plain(intro_text),
-                        Comp.Image(file=str(processed_path))
-                    ])
+                    try:
+                        yield event.chain_result([
+                            Comp.Plain(intro_text),
+                            Comp.Image(file=str(processed_path)),
+                        ])
+                    except Exception as e:
+                        logger.error(f"发送开局消息失败: {e}", exc_info=True)
+                        yield event.plain_result("发送开局消息时出错，游戏中断。")
+                        return
                 else:
-                    # 普通模式（非官机）：提示「退出本局」指令可提前结束这一局
                     intro_text += "\n发送「退出本局」可提前结束这一局。"
-                    yield event.chain_result([
-                        Comp.Plain(intro_text),
-                        Comp.Image(file=str(processed_path))
-                    ])
+                    try:
+                        yield event.chain_result([
+                            Comp.Plain(intro_text),
+                            Comp.Image(file=str(processed_path)),
+                        ])
+                    except Exception as e:
+                        logger.error(f"发送开局消息失败: {e}", exc_info=True)
+                        yield event.plain_result("发送开局消息时出错，游戏中断。")
+                        return
 
-                answered_correctly = False
-                winner_name = None
-                winner_id = None
-                winner_platform = None
-                winners_list = []
-                first_correct_time = None
-                reward_valid_time = self.config.get("reward_valid_time", 0)
-                user_quit = False
-                quitter_name = None
-                quit_ended_round = False
-                any_genuine_attempt = False
-                failed_attempters = []
+                # 成功发出题目后再扣减当日开局次数
+                await asyncio.to_thread(
+                    self.db.update_user_play,
+                    user_id,
+                    event.get_sender_name(),
+                    user_platform,
+                )
+
+                try:
+                    reward_valid_time = max(0, int(self.config.get("reward_valid_time", 0)))
+                except (TypeError, ValueError):
+                    reward_valid_time = 0
 
                 logger.info(f"[猜曲绘] 奖励有效时间配置: {reward_valid_time}秒")
 
-                @session_waiter(timeout=timeout_seconds)
-                async def jacket_waiter(controller: SessionController, answer_event: AstrMessageEvent):
-                    nonlocal answered_correctly, winner_name, winner_id, winner_platform, first_correct_time, winners_list, user_quit, quitter_name
-                    nonlocal any_genuine_attempt, quit_ended_round
-
-                    # 官方机器人平台：wordle 应答制，仅处理 @机器人 的消息
-                    if is_official_round and not self._is_at_bot(answer_event):
-                        return
-
-                    answer_text = answer_event.message_str.strip()
-                    if not answer_text:
-                        return
-                    if answer_text.startswith("/"):
-                        # 兼容 "/" 前缀指令别名（如 /退出）
-                        answer_text = answer_text[1:].strip()
-
-                    # 仅退出本局：支持「仅退出本局」、「退出本局」；若非自动模式，发送「退出」也视为退出本局
-                    if answer_text in ["仅退出本局", "退出本局"] or (answer_text == "退出" and not auto_mode):
-                        quit_ended_round = True
-                        controller.stop()
-                        return
-
-                    # 退出自动模式：任何时候可触发，本局继续、自动模式停止
-                    if answer_text in ["退出自动模式", "退出"]:
-                        user_quit = True
-                        quitter_name = answer_event.get_sender_name()
-                        if auto_mode:
-                            self.auto_quit_flags.add(session_id)
-                        await answer_event.send(answer_event.plain_result("已退出自动模式，本局结束后将停止猜曲绘模式。"))
-                        return
-
-                    is_correct, matched_name = self.data_manager.check_answer(
-                        game_session.game_data.correct_song.music_id,
-                        answer_text
-                    )
-
-                    if is_correct:
-                        answerer_id, answerer_platform = self._get_account_identity(answer_event)
-                        if self._is_event_user_blacklisted(answer_event, answerer_id):
-                            return
-                        # 每日次数只限制「开局」，不限制别人答题。
-                        # 旧实现在这里对答题者再查一次，超限就静默 return，答案被吞掉。
-
-                        current_time = time.time()
-
-                        if not answered_correctly:
-                            answered_correctly = True
-                            winner_name = answer_event.get_sender_name()
-                            winner_id = answerer_id
-                            winner_platform = answerer_platform
-                            first_correct_time = current_time
-                            winners_list.append({
-                                'user_id': answerer_id,
-                                'platform_name': answerer_platform,
-                                'user_name': answer_event.get_sender_name(),
-                                'answer_time': current_time,
-                                'is_first': True
-                            })
-
-                            if reward_valid_time > 0:
-                                logger.info(f"[猜曲绘] 第一个答对者: {winner_name}，启动{reward_valid_time}秒奖励有效时间")
-                                async def stop_after_delay():
-                                    await asyncio.sleep(reward_valid_time)
-                                    controller.stop()
-                                self._track_task(asyncio.create_task(stop_after_delay()))
-                            else:
-                                controller.stop()
-                        else:
-                            time_since_first_correct = current_time - first_correct_time
-                            if time_since_first_correct <= reward_valid_time and reward_valid_time > 0:
-                                if not any(w['user_id'] == answerer_id for w in winners_list):
-                                    winners_list.append({
-                                        'user_id': answerer_id,
-                                        'platform_name': answerer_platform,
-                                        'user_name': answer_event.get_sender_name(),
-                                        'answer_time': current_time,
-                                        'is_first': False
-                                    })
-                                    logger.info(f"[猜曲绘] 奖励有效时间内额外答对: {answer_event.get_sender_name()} (+{time_since_first_correct:.2f}s)")
-                    else:
-                        # 精确命中其他歌曲名才算真实作答，闲聊不计入统计
-                        if self.data_manager.is_known_song_name(answer_text):
-                            any_genuine_attempt = True
-                            answerer_id, answerer_platform = self._get_account_identity(answer_event)
-                            if not self._is_event_user_blacklisted(answer_event, answerer_id):
-                                if not any(
-                                    w['user_id'] == answerer_id and w['platform_name'] == answerer_platform
-                                    for w in failed_attempters
-                                ):
-                                    failed_attempters.append({
-                                        'user_id': answerer_id,
-                                        'platform_name': answerer_platform,
-                                        'user_name': answer_event.get_sender_name(),
-                                    })
-
-                try:
-                    await jacket_waiter(event, session_filter=NonAnswerSkipFilter())
-                except TimeoutError:
-                    game_session.game_ended_by_timeout = True
+                round_outcome = await self._run_jacket_round_waiter(
+                    event=event,
+                    session_id=session_id,
+                    game_session=game_session,
+                    timeout_seconds=timeout_seconds,
+                    is_official_round=is_official_round,
+                    auto_mode=auto_mode,
+                    reward_valid_time=reward_valid_time,
+                )
+                answered_correctly = round_outcome["answered_correctly"]
+                winner_name = round_outcome["winner_name"]
+                winner_id = round_outcome["winner_id"]
+                winner_platform = round_outcome["winner_platform"]
+                winners_list = round_outcome["winners_list"]
+                user_quit = round_outcome["user_quit"]
+                quit_ended_round = round_outcome["quit_ended_round"]
+                any_genuine_attempt = round_outcome["any_genuine_attempt"]
+                failed_attempters = round_outcome["failed_attempters"]
 
                 # 有人答对或有人真实作答都算本局有回答，仅整局无人作答才累计
                 if answered_correctly or any_genuine_attempt:
                     consecutive_no_answer = 0
-                else:
+                elif not quit_ended_round:
                     consecutive_no_answer += 1
 
                 correct_song = game_session.game_data.correct_song
                 correct_name = correct_song.display_name
 
-                # 真实答错的玩家按本人记一次失败尝试（每局每人最多一次）
+                winner_keys = {
+                    (w['user_id'], w['platform_name']) for w in winners_list
+                }
                 for failed in failed_attempters:
+                    if (failed['user_id'], failed['platform_name']) in winner_keys:
+                        continue
                     await asyncio.to_thread(
                         self.db.update_user_score,
                         failed['user_id'],
@@ -2538,11 +3311,8 @@ class GuessJacketPlugin(Star):
                         failed['platform_name'],
                     )
 
-                if quit_ended_round:
-                    result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
-                elif game_session.game_ended_by_timeout:
-                    result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
-                elif answered_correctly:
+                # 优先结算获奖者，防止奖励有效时间内超时或退出抹掉答对记录
+                if answered_correctly:
                     if len(winners_list) == 1:
                         result_text = f"🎉 {winner_name}答对了！获得{game_session.game_data.score}分！\n正确答案: {correct_name}"
                         await asyncio.to_thread(
@@ -2560,7 +3330,6 @@ class GuessJacketPlugin(Star):
                             f"{'、'.join(winner_names)}\n\n"
                             f"正确答案: {correct_name}"
                         )
-
                         for winner in winners_list:
                             await asyncio.to_thread(
                                 self.db.update_user_score,
@@ -2570,11 +3339,14 @@ class GuessJacketPlugin(Star):
                                 True,
                                 winner['platform_name'],
                             )
+                elif quit_ended_round:
+                    result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
+                elif game_session.game_ended_by_timeout:
+                    result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
                 else:
                     result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
 
-                if not answered_correctly and not any_genuine_attempt:
-                    # 整局无任何真实作答时，才由发起者承担本局的失败记录
+                if not answered_correctly and not any_genuine_attempt and not quit_ended_round:
                     await asyncio.to_thread(
                         self.db.update_user_score,
                         user_id,
@@ -2584,73 +3356,49 @@ class GuessJacketPlugin(Star):
                         user_platform,
                     )
 
-                if user_quit and not quit_ended_round:
-                    result_text += "\n已退出自动模式，本局结束后将停止猜曲绘模式"
-                elif consecutive_no_answer >= 3 and auto_mode:
+                if consecutive_no_answer >= 3 and auto_mode and session_id not in self.auto_quit_flags:
                     self.auto_quit_flags.add(session_id)
                     result_text += f"\n连续{consecutive_no_answer}局无人回答，自动猜曲绘已停止"
-                elif auto_mode and session_id not in self.auto_quit_flags:
+                elif auto_mode and session_id not in self.auto_quit_flags and not user_quit:
                     result_text += "\n自动猜曲绘模式：3秒后开始下一局，发送「退出自动模式」可停止"
 
                 if auto_mode and session_id not in self.auto_quit_flags and not user_quit:
-                    # 自动模式：只显示结果与歌名，随后自动开始下一局，不出现 markdown 按钮
                     yield event.plain_result(result_text)
                 else:
                     result_text += "\n" + "\n".join(
                         self._build_server_footer(event, round_server)
                     )
                     if is_official_round:
-                        # 官方机器人以 markdown 渲染结算消息，附切换/绑定/查分/排行榜连接与快捷入口
                         await self._send_markdown_text(event, result_text)
                     else:
                         yield event.plain_result(result_text)
 
-                original_jacket_img = await asyncio.to_thread(
-                    self.cloud_jacket_loader.load_jacket_image, correct_song.music_id, round_server
-                )
-                if original_jacket_img:
-                    original_path = self.output_dir / f"original_{time.time_ns()}.png"
-                    try:
-                        await asyncio.to_thread(original_jacket_img.save, original_path)
-                        yield event.image_result(str(original_path))
-                    finally:
-                        original_jacket_img.close()
+                if original_path.exists():
+                    yield event.image_result(str(original_path))
+                else:
+                    original_jacket_img = await self.cloud_jacket_loader.load_jacket_image_async(
+                        correct_song.music_id,
+                        round_server,
+                    )
+                    if original_jacket_img:
+                        fallback_original_path = self.output_dir / f"original_{time.time_ns()}.png"
+                        try:
+                            await asyncio.to_thread(original_jacket_img.save, fallback_original_path)
+                            yield event.image_result(str(fallback_original_path))
+                        finally:
+                            original_jacket_img.close()
 
-
-                self.active_sessions.discard(session_id)
+                # 保持 session_id 在 active_sessions 内直至整个自动会话结束（外层 finally 释放）
                 self.game_sessions.pop(session_id, None)
                 self.last_game_end_time[session_id] = time.time()
 
                 if not auto_mode or session_id in self.auto_quit_flags:
                     break
 
-                # 自动模式间隙：等待并检测退出
-                quit_in_gap = False
-                gap_quitter_name = None
+                quit_in_gap = await self._run_auto_gap_waiter(event, session_id)
 
-                @session_waiter(timeout=3)
-                async def gap_waiter(controller: SessionController, gap_event: AstrMessageEvent):
-                    nonlocal quit_in_gap, gap_quitter_name
-                    # 官方机器人平台仅响应 @机器人 的指令
-                    if self._get_event_platform_name(gap_event) == OFFICIAL_PLATFORM_NAME and not self._is_at_bot(gap_event):
-                        return
-                    gap_text = gap_event.message_str.strip()
-                    if gap_text.startswith("/"):
-                        # 兼容 "/" 前缀指令别名（如 /退出）
-                        gap_text = gap_text[1:].strip()
-                    if gap_text in ["退出自动模式", "退出"]:
-                        quit_in_gap = True
-                        gap_quitter_name = gap_event.get_sender_name()
-                        self.auto_quit_flags.add(session_id)
-                        controller.stop()
-
-                try:
-                    await gap_waiter(event, session_filter=NonAnswerSkipFilter())
-                except TimeoutError:
-                    pass
-
-                if quit_in_gap:
-                    yield event.plain_result(f"已退出自动猜曲绘模式~")
+                if quit_in_gap or session_id in self.auto_quit_flags:
+                    yield event.plain_result("已退出自动猜曲绘模式~")
                     break
 
                 self.last_game_end_time.pop(session_id, None)
@@ -2685,13 +3433,20 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        canonical_user_id, _ = self._get_account_identity(event)
+        canonical_user_id, canonical_platform = await self._get_account_identity_async(event)
         if self._is_event_user_blacklisted(event, canonical_user_id):
             yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
             return
 
-        async for result in self._guess_jacket_impl(event, auto_mode=False):
-            yield result
+        async with contextlib.aclosing(
+            self._guess_jacket_impl(
+                event,
+                auto_mode=False,
+                user_identity=(canonical_user_id, canonical_platform),
+            )
+        ) as gen:
+            async for result in gen:
+                yield result
 
     @_command("自动猜曲绘", alias={"自动猜封面", "/自动猜曲绘", "/自动猜封面"})
     async def start_auto_guess_jacket(self, event: AstrMessageEvent):
@@ -2706,25 +3461,31 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        canonical_user_id, _ = self._get_account_identity(event)
+        canonical_user_id, canonical_platform = await self._get_account_identity_async(event)
         if self._is_event_user_blacklisted(event, canonical_user_id):
             yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
             return
 
-        session_id = event.unified_msg_origin
-        self.auto_sessions.add(session_id)
-        self.auto_quit_flags.discard(session_id)
-
-        yield event.plain_result("已开启自动猜曲绘模式！发送「退出自动模式」可随时停止~")
-
-        async for result in self._guess_jacket_impl(event, auto_mode=True):
-            yield result
+        async with contextlib.aclosing(
+            self._guess_jacket_impl(
+                event,
+                auto_mode=True,
+                user_identity=(canonical_user_id, canonical_platform),
+            )
+        ) as gen:
+            async for result in gen:
+                yield result
 
     @_command("退出自动模式", alias={"退出", "/退出自动模式", "/退出"})
     async def quit_auto_mode(self, event: AstrMessageEvent):
         """退出自动猜曲绘模式（对局进行中时由对局等待器处理）"""
         session_id = event.unified_msg_origin
-        if session_id not in self.auto_sessions and session_id not in self.active_sessions:
+        if session_id not in self.auto_sessions:
+            return
+        user_id, _ = await self._get_account_identity_async(event)
+        if self._is_event_user_blacklisted(event, user_id):
+            return
+        if session_id not in self.auto_sessions:
             return
         self.auto_sessions.discard(session_id)
         self.auto_quit_flags.add(session_id)
@@ -2739,9 +3500,12 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        raw_user_id = str(event.get_sender_id())
+        raw_user_id = str(event.get_sender_id()).strip()
         raw_platform_name = self._get_event_platform_name(event)
-        user_id, platform_name = self._get_account_identity(event)
+        user_id, platform_name = await self._get_account_identity_async(event)
+        if self._is_event_user_blacklisted(event, user_id):
+            yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
+            return
         user_name = event.get_sender_name()
 
         platform_display_name = {
@@ -2752,13 +3516,15 @@ class GuessJacketPlugin(Star):
             f"🌐 平台: {platform_display_name}",
         ]
         if raw_platform_name == OFFICIAL_PLATFORM_NAME:
-            if user_id != raw_user_id:
+            if platform_name == DEFAULT_PLATFORM_NAME:
                 identity_lines.append(f"🔗 统计账号: {user_id}")
             elif platform_name == OFFICIAL_PLATFORM_NAME:
                 identity_lines.extend([
                     "当前官方机器人账号尚未绑定QQ号。",
                     "请先发送 /绑定QQ 你的QQ号，完成邮箱验证后再使用。",
                 ])
+        elif user_id != raw_user_id:
+            identity_lines.append(f"🔗 统计账号: {user_id}")
         identity_text = "\n".join(identity_lines)
 
         user_data = await asyncio.to_thread(
@@ -2823,10 +3589,12 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        self._cleanup_output_dir()
+        await asyncio.to_thread(self._cleanup_output_dir)
 
-        ranking_count = self.config.get("ranking_display_count", 10)
-        ranking_count = max(1, min(int(ranking_count), 50))
+        try:
+            ranking_count = max(1, min(int(self.config.get("ranking_display_count", 10)), 50))
+        except (TypeError, ValueError):
+            ranking_count = 10
         rows = await asyncio.to_thread(self.db.get_ranking, ranking_count)
 
         if not rows:
@@ -2854,8 +3622,11 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        sender_id, platform_name = self._get_account_identity(event)
-        parts = event.message_str.strip().split(maxsplit=1)
+        sender_id, platform_name = await self._get_account_identity_async(event)
+        if self._is_event_user_blacklisted(event, sender_id):
+            yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
+            return
+        parts = (event.message_str or "").strip().split(maxsplit=1)
         custom_name = parts[1].strip() if len(parts) > 1 else None
 
         if custom_name:
@@ -2895,7 +3666,6 @@ class GuessJacketPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
 
-        # 获取当前启用的效果列表
         enabled_effects = self.effect_processor.get_enabled_effects()
         effects_text = "\n".join([
             f"- {self.effect_processor.EFFECTS[e]['name']}: {'⭐' * self.effect_processor.EFFECTS[e]['difficulty']} ({self.effect_processor.EFFECTS[e]['difficulty']}分)"
@@ -2935,14 +3705,12 @@ class GuessJacketPlugin(Star):
         yield event.plain_result("正在刷新本地数据，请稍候...")
 
         try:
-            self.data_manager.reload_data()
+            await asyncio.to_thread(self.data_manager.reload_data)
             self.songs = self.data_manager.get_all_songs()
 
-            # master 题库已同步时，重新套用（保证刷新后仍是同步数据优先）
             if self.master_data.is_ready(SERVER_JP) or self.master_data.is_ready(SERVER_SC):
                 self._on_master_updated()
 
-            # 重新加载效果配置
             self.effect_processor = JacketEffectProcessor(dict(self.config))
 
             yield event.plain_result(
@@ -2958,6 +3726,8 @@ class GuessJacketPlugin(Star):
 
     async def init(self):
         """插件初始化后的异步钩子"""
+        if self._stopping:
+            return
         if self._cleanup_task is None:
             self._cleanup_task = self._track_task(asyncio.create_task(self._periodic_cleanup()))
         if self._init_task is None:
@@ -2966,7 +3736,7 @@ class GuessJacketPlugin(Star):
             self._master_task = self._track_task(asyncio.create_task(self._start_master_data()))
 
     async def terminate(self):
-        """插件终止时取消任务并释放题库资源。"""
+        """插件终止时取消任务并释放题库与会话资源。"""
         logger.info("Closing PJSK Guess Jacket Plugin...")
         self._stopping = True
 
@@ -2977,7 +3747,17 @@ class GuessJacketPlugin(Star):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
         self.session_locks.clear()
+        self.active_sessions.clear()
+        self.auto_sessions.clear()
+        self.auto_quit_flags.clear()
+        self.game_sessions.clear()
+        self.songs.clear()
         self.image_generator.clear_fonts()
+
+        try:
+            await self.cloud_jacket_loader.close()
+        except Exception as e:
+            logger.warning(f"关闭曲绘下载会话时出错: {e}")
 
         try:
             await self.master_data.terminate()

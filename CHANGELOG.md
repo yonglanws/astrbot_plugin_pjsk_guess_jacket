@@ -1,5 +1,14 @@
 # 更新日志
 
+### v1.4.5
+- 修复自动模式第 2 局起过早释放 `active_sessions` 导致并发重入/局中切服，以及 `start_auto_guess_jacket` 校验前污染 `auto_sessions`/`auto_quit_flags` 的问题。
+- 修复结算分支顺序：`answered_correctly` 优先于超时/退出，防止奖励有效时间内超时或退出丢失获奖者分数；提前退出不再误扣开局者失败次数，取消残留延时任务，多赢家按 `(user_id, platform_name)` 去重。
+- 排行榜 Pilmoji 远程拉取增加 SSL/网络异常降级与 120s 熔断，纯 ASCII/CJK 文本直接用 Pillow 绘制；修复 PIL Image 泄漏并清洗昵称换行/空值。
+- `SessionFilter` 统一命名空间前缀（`guess_jacket:`）并检查 `activated_handlers` 放行无关指令；官机群聊在 `SessionFilter` 与 waiter 双层执行 `_is_at_bot` 过滤，非官机群聊保留免 @ 回答并同步开局文案；间隙 waiter 仅拦截退出词。
+- 修复国服未就绪回退日服时服务器未对齐、`daily_plays` 在发图前提前扣减、手动局触发自动模式退出文案重复与 `answer_timeout` 未限幅问题；`CloudJacketLoader` 改为唯一临时文件原子缓存写并校验 `img.load()`。
+- 修复 `master_data_service` 共享缓存离线重建、唯一 `.tmp`、版本守卫、启动重落盘与 `extras_updated` 双重重建；Haruki 别名按已知曲目 ID 动态拉取并清洗中文译名换行；SQLite WAL 仅在 `init_db` 设置并补齐索引，同步 DB/文件 I/O 移出事件循环，`is_known_song_name` 优化为 O(1) 集合查询。
+- 统一 `mzkbot_openid`/黑名单/管理员 `.strip().casefold()` 归一化，补齐查分/改名/切服/退出黑名单校验并修复 `per_user_replace` 查分统计账号展示；保留 v1.4.3 宽松答案匹配逻辑不变。
+
 ### v1.4.4
 - 识别 QQ 官方 Webhook 适配器（qq_official_webhook），与 qq_official 一起归一到本插件的官方平台键；此前 Webhook 模式下绑定解析不生效，分数会按 qq_official_webhook 另记一份。
 - 黑名单/超级用户判定补上 event.extra 里的 mzkbot_openid：per_user_replace 后 sender 已换成绑定 QQ，按 openid 配置的拉黑/管理员权限不再失效。

@@ -1,9 +1,10 @@
 name: astrbot_plugin_pjsk_guess_jacket
 display_name: PJSK猜曲绘插件
 desc: PJSK猜曲绘游戏，用户根据处理后的封面图片猜出歌曲名称
-version: v1.4.4
+version: v1.4.5
 author: 慵懒午睡
 repo: https://github.com/yonglanws/astrbot_plugin_pjsk_guess_jacket
 support_platforms:                         # （可选）支持的平台适配器列表
    - aiocqhttp
    - qq_official
+   - qq_official_webhook
